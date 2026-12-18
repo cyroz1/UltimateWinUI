@@ -15,11 +15,11 @@
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
                     <StackPanel Grid.Column="0">
-                        <TextBlock Text="Create a restore point before applying" FontSize="14" />
+                        <TextBlock Text="Create a restore point before applying" FontSize="14" TextWrapping="Wrap" />
                         <TextBlock Style="{StaticResource CaptionStyle}"
                                    Text="Optional safety snapshot before apply scripts. Off by default." />
                     </StackPanel>
-                    <ToggleSwitch x:Name="RestorePointToggle" Grid.Column="1" Toggled="RestorePointToggle_Toggled" />
+                    <ToggleSwitch x:Name="RestorePointToggle" Grid.Column="1" Margin="16,0,0,0" Toggled="RestorePointToggle_Toggled" />
                 </Grid>
             </Border>
             <Border Style="{StaticResource TweakCardStyle}">
@@ -29,11 +29,11 @@
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
                     <StackPanel Grid.Column="0">
-                        <TextBlock Text="Confirm before running Advanced tweaks" FontSize="14" />
+                        <TextBlock Text="Confirm before running Advanced tweaks" FontSize="14" TextWrapping="Wrap" />
                         <TextBlock Style="{StaticResource CaptionStyle}"
                                    Text="Advanced tweaks can disable Defender, the firewall, UAC, mitigations and similar protections." />
                     </StackPanel>
-                    <ToggleSwitch x:Name="ConfirmAdvancedToggle" Grid.Column="1" Toggled="ConfirmAdvancedToggle_Toggled" />
+                    <ToggleSwitch x:Name="ConfirmAdvancedToggle" Grid.Column="1" Margin="16,0,0,0" Toggled="ConfirmAdvancedToggle_Toggled" />
                 </Grid>
             </Border>
 
@@ -45,10 +45,10 @@
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
                     <StackPanel Grid.Column="0">
-                        <TextBlock Text="Theme" FontSize="14" />
+                        <TextBlock Text="Theme" FontSize="14" TextWrapping="Wrap" />
                         <TextBlock Style="{StaticResource CaptionStyle}" Text="Follows the Windows Settings app look. System matches Windows." />
                     </StackPanel>
-                    <ComboBox x:Name="ThemeCombo" Grid.Column="1" MinWidth="140" SelectionChanged="ThemeCombo_SelectionChanged">
+                    <ComboBox x:Name="ThemeCombo" Grid.Column="1" MinWidth="140" Margin="16,0,0,0" VerticalAlignment="Center" SelectionChanged="ThemeCombo_SelectionChanged">
                         <ComboBoxItem Content="System" />
                         <ComboBoxItem Content="Light" />
                         <ComboBoxItem Content="Dark" />
