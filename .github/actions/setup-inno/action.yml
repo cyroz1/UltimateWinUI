@@ -1,0 +1,37 @@
+name: Set up Inno Setup
+description: >-
+  Installs the pinned Inno Setup and proves ISCC.exe really is that
+  version. Shared by the build check and the release workflow so the two
+  can never drift onto different installer toolchains.
+
+runs:
+  using: composite
+  steps:
+    # The old pin was 6.2.1, which cannot compile this installer at all:
+    # x64compatible in ArchitecturesAllowed arrived in Inno Setup 6.3,
+    # and 6.2.1 also predates later security fixes. It only looked like
+    # it worked because the runner image ships a newer Inno Setup and
+    # choco would not downgrade it without being told to, so CI was
+    # silently building with whatever the image happened to carry.
+    # 6.7.1 is what the windows-latest image carries today; the pin plus
+    # --allow-downgrade means a future image cannot change the toolchain
+    # underneath a release either.
+    - name: Install Inno Setup 6.7.1
+      shell: pwsh
+      run: choco install innosetup --version=6.7.1 --allow-downgrade --yes --no-progress
+
+    # Pinning the package is not proof the binary is that version, which
+    # is exactly how the 6.2.1 pin went unnoticed. Check ISCC itself and
+    # fail loudly rather than build an installer with an unknown compiler.
+    - name: Verify ISCC version
+      shell: pwsh
+      run: |
+        $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
+        if (-not (Test-Path $iscc)) { throw "Inno Setup compiler not found at $iscc" }
+        $info = (Get-Item $iscc).VersionInfo
+        $reported = @($info.FileVersion, $info.ProductVersion) | Where-Object { $_ }
+        Write-Host "ISCC at $iscc reports version: $($reported -join ', ')"
+        if (-not ($reported | Where-Object { $_ -match '^6\.7\.1(\.|$)' })) {
+          throw "Expected Inno Setup 6.7.1, but ISCC reports '$($reported -join ', ')'. Refusing to build an installer with a compiler that is not the pinned one."
+        }
+        "ISCC=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8

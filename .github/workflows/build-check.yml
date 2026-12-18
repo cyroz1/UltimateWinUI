@@ -1,9 +1,14 @@
 name: Build check
 
 # The release workflow only runs on tags, which is how a commit that had
-# never compiled (bd465bd) sat on main undetected. This builds the app on
-# every push to main and every pull request, so a C# or XAML error shows up
-# on the commit that introduced it instead of at the next release.
+# never compiled (bd465bd) sat on main undetected. This runs on every push
+# to main and every pull request, and it checks everything a release would
+# check: the catalog still matches the generator, the app publishes for
+# both architectures, and Inno Setup can actually compile the installer
+# from that publish output. That last one matters because the release
+# workflow pinned an Inno Setup too old to understand the installer's own
+# architecture settings, and nothing noticed until an audit did, since
+# the only place ISCC ever ran was a tag build.
 
 on:
   push:
@@ -17,8 +22,20 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  catalog-check:
+    name: Catalog matches generator output
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Regenerate catalog and compare
+        uses: ./.github/actions/catalog-check
+
   build:
-    name: Build ${{ matrix.platform }}
+    name: Build ${{ matrix.platform }} app and installer
     runs-on: windows-latest
     permissions:
       contents: read
@@ -26,10 +43,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: x64
+          - arch: x64
+            platform: x64
             runtime: win-x64
-          - platform: arm64
+            allowed_arch: x64compatible
+            install_mode: x64compatible
+          - arch: arm64
+            platform: arm64
             runtime: win-arm64
+            allowed_arch: arm64
+            install_mode: arm64
     steps:
       - name: Check out source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -39,6 +62,45 @@ jobs:
         with:
           dotnet-version: 8.0.x
 
-      - name: Build
+      - name: Set up Inno Setup
+        uses: ./.github/actions/setup-inno
+
+      # A publish rather than a plain build, because publish is what the
+      # installer consumes and it exercises the self-contained runtime
+      # and asset copying that a build alone does not. The version is a
+      # placeholder; only tag builds produce installers anyone sees, and
+      # this one is thrown away with the runner.
+      - name: Publish and compile installer
         shell: pwsh
-        run: dotnet build src/UltimateWinUI/UltimateWinUI.csproj --configuration Release -p:Platform=${{ matrix.platform }} --runtime ${{ matrix.runtime }}
+        env:
+          ARCH: ${{ matrix.arch }}
+          RUNTIME: ${{ matrix.runtime }}
+          PLATFORM: ${{ matrix.platform }}
+          ALLOWED_ARCH: ${{ matrix.allowed_arch }}
+          INSTALL_MODE: ${{ matrix.install_mode }}
+        run: |
+          $publishDir = Join-Path $env:GITHUB_WORKSPACE "artifacts/publish/$env:RUNTIME"
+          $installerDir = Join-Path $env:GITHUB_WORKSPACE "artifacts/installers"
+          New-Item -ItemType Directory -Force -Path $publishDir, $installerDir | Out-Null
+
+          dotnet publish src/UltimateWinUI/UltimateWinUI.csproj `
+            --configuration Release `
+            --runtime $env:RUNTIME `
+            --self-contained true `
+            -p:Platform=$env:PLATFORM `
+            --output $publishDir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          & $env:ISCC `
+            "/DAppVersion=0.0.0" `
+            "/DPublishDir=$publishDir" `
+            "/DOutName=UltimateWinUI-$env:ARCH-Setup-check" `
+            "/DArchAllowed=$env:ALLOWED_ARCH" `
+            "/DIn64Bit=$env:INSTALL_MODE" `
+            "/O$installerDir" `
+            installer/UltimateWinUI.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $installer = Join-Path $installerDir "UltimateWinUI-$env:ARCH-Setup-check.exe"
+          if (-not (Test-Path $installer)) { throw "Inno Setup reported success but $installer does not exist" }
+          Write-Host "Installer compiled: $installer ($([math]::Round((Get-Item $installer).Length / 1MB, 1)) MB)"
