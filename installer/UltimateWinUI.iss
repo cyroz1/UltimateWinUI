@@ -307,8 +307,7 @@ begin
   begin
     Log('Kept for a pending RunOnce step: ' + KeptForRunOnce);
     if not UninstallSilent then
-      MsgBox('UltimateWinUI kept these folders:' + #13#10#13#10 + KeptForRunOnce +
-        #13#10 + 'A tweak you ran has scheduled one of the scripts in there to ' +
+      MsgBox('UltimateWinUI kept these folders:' + #13#10#13#10 + KeptForRunOnce + #13#10 + 'A tweak you ran has scheduled one of the scripts in there to ' +
         'run at the next restart, most likely a Safe Mode step that also brings ' +
         'Windows back out of Safe Mode. Deleting it now could leave the PC stuck ' +
         'there. Restart to let it finish, then delete ' + Root + ' by hand.',
