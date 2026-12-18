@@ -36,6 +36,11 @@ public sealed partial class HomePage : Page
         TweakCountText.Text = total.ToString();
         DetectedCountText.Text = detected.ToString();
         AppliedCountText.Text = applied.ToString();
+        // Otherwise a screen reader gets three loose numbers with the labels
+        // as separate stops, and no way to tell which belongs to which.
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(TweakCountCard, $"{total} tweaks");
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(DetectedCountCard, $"{detected} states detected live");
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(AppliedCountCard, $"{applied} applied through the app");
     }
 
     private void CategoryButton_Click(object sender, RoutedEventArgs e)

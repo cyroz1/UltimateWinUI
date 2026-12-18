@@ -2,6 +2,7 @@ using System;
 using Microsoft.UI;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using UltimateWinUI.Views;
@@ -11,6 +12,11 @@ namespace UltimateWinUI;
 public sealed partial class MainWindow : Window
 {
     private bool _suppressSelection;
+    // Where the user was before searching, so clearing the search box can
+    // put them back instead of dumping them on Home.
+    private string _pageBeforeSearch = "home";
+    private bool _searching;
+    private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _searchTimer;
 
     public MainWindow()
     {
@@ -20,11 +26,64 @@ public sealed partial class MainWindow : Window
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(AppTitleBar);
 
-        var appWindow = GetAppWindow();
-        appWindow.Resize(new Windows.Graphics.SizeInt32(1180, 780));
+        SizeWindowForDisplay();
         Title = "UltimateWinUI";
 
+        // Live search, but not on every keystroke: rebuilding the cards is
+        // cheap for this catalog, yet doing it mid-word still makes the page
+        // flicker under the user's hands. A short pause is enough.
+        _searchTimer = DispatcherQueue.CreateTimer();
+        _searchTimer.Interval = TimeSpan.FromMilliseconds(200);
+        _searchTimer.IsRepeating = false;
+        _searchTimer.Tick += (_, _) => RunSearch(SearchBox.Text);
+
         BuildNavigation();
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern uint GetDpiForWindow(IntPtr hwnd);
+
+    /// <summary>
+    /// Opens at 1180x780 logical pixels, centred, and never bigger than the
+    /// work area.
+    ///
+    /// AppWindow.Resize takes physical pixels, so the old flat 1180x780
+    /// shrank as the display scale went up: at 150% it opened at about
+    /// 787x520 logical, at 200% about 590x390, which is where a lot of the
+    /// clipping people saw came from. XamlRoot isn't up yet in the
+    /// constructor, so the scale comes from GetDpiForWindow instead.
+    /// </summary>
+    private void SizeWindowForDisplay()
+    {
+        var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+        var appWindow = GetAppWindow();
+        var dpi = GetDpiForWindow(hwnd);
+        var scale = (dpi == 0 ? 96 : dpi) / 96.0;
+
+        var width = (int)Math.Round(1180 * scale);
+        var height = (int)Math.Round(780 * scale);
+
+        // A scaled 1180 can be wider than a small or heavily scaled screen.
+        // Clamp to the work area and centre in it, rather than opening with
+        // an edge off the display.
+        var work = DisplayArea.GetFromWindowId(appWindow.Id, DisplayAreaFallback.Primary).WorkArea;
+        width = Math.Min(width, work.Width);
+        height = Math.Min(height, work.Height);
+        appWindow.MoveAndResize(new Windows.Graphics.RectInt32(
+            work.X + Math.Max(0, (work.Width - width) / 2),
+            work.Y + Math.Max(0, (work.Height - height) / 2),
+            width,
+            height));
+
+        // Below this the cards and their controls stop being usable even
+        // stacked. Also physical pixels, so it scales the same way. It
+        // won't track a later move to a display with a different scale,
+        // which only makes the floor a little off, not the layout.
+        if (appWindow.Presenter is OverlappedPresenter presenter)
+        {
+            presenter.PreferredMinimumWidth = (int)Math.Round(560 * scale);
+            presenter.PreferredMinimumHeight = (int)Math.Round(420 * scale);
+        }
     }
 
     private AppWindow GetAppWindow()
@@ -34,39 +93,37 @@ public sealed partial class MainWindow : Window
         return AppWindow.GetFromWindowId(id);
     }
 
+    private static NavigationViewItem NavItem(string content, string glyph, string tag)
+    {
+        var item = new NavigationViewItem
+        {
+            Content = content,
+            Icon = new FontIcon { Glyph = glyph },
+            Tag = tag,
+        };
+        // Content is a string, which a screen reader usually picks up, but
+        // in compact and minimal modes the text isn't shown at all. Name it
+        // outright so the rail isn't a row of unnamed icons.
+        AutomationProperties.SetName(item, content);
+        ToolTipService.SetToolTip(item, content);
+        return item;
+    }
+
     private void BuildNavigation()
     {
-        var home = new NavigationViewItem
-        {
-            Content = "Home",
-            Icon = new FontIcon { Glyph = "\uE80F" },
-            Tag = "home",
-        };
+        var home = NavItem("Home", "\uE80F", "home");
         NavView.MenuItems.Add(home);
 
         NavView.MenuItems.Add(new NavigationViewItemSeparator());
         foreach (var cat in App.Catalog.Categories)
         {
-            NavView.MenuItems.Add(new NavigationViewItem
-            {
-                Content = cat.Name,
-                Icon = new FontIcon { Glyph = cat.IconGlyph },
-                Tag = "category:" + cat.Name,
-            });
+            var item = NavItem(cat.Name, cat.IconGlyph, "category:" + cat.Name);
+            AutomationProperties.SetHelpText(item, cat.Description);
+            NavView.MenuItems.Add(item);
         }
 
-        NavView.FooterMenuItems.Add(new NavigationViewItem
-        {
-            Content = "Logs",
-            Icon = new FontIcon { Glyph = "\uE8A5" },
-            Tag = "logs",
-        });
-        NavView.FooterMenuItems.Add(new NavigationViewItem
-        {
-            Content = "Settings",
-            Icon = new FontIcon { Glyph = "\uE713" },
-            Tag = "settings",
-        });
+        NavView.FooterMenuItems.Add(NavItem("Logs", "\uE8A5", "logs"));
+        NavView.FooterMenuItems.Add(NavItem("Settings", "\uE713", "settings"));
 
         _suppressSelection = true;
         NavView.SelectedItem = home;
@@ -86,6 +143,30 @@ public sealed partial class MainWindow : Window
 
     public void NavigateTo(string tag)
     {
+        // Search is a page of its own, so it has to take the highlight off
+        // the pane. Leaving the old item selected didn't just look wrong:
+        // NavigationView raises no SelectionChanged when the user clicks the
+        // item that's already selected, so that one page became unreachable
+        // until they visited somewhere else first.
+        if (tag.StartsWith("search:", StringComparison.Ordinal))
+        {
+            ShowSearch(tag["search:".Length..]);
+            return;
+        }
+
+        // An unknown tag (a bad --page argument, say) shouldn't strand the
+        // search box pointing back at a page that doesn't exist.
+        if (tag is not ("home" or "logs" or "settings"))
+        {
+            var known = false;
+            if (tag.StartsWith("category:", StringComparison.Ordinal))
+                foreach (var cat in App.Catalog.Categories)
+                    if (cat.Name == tag["category:".Length..]) known = true;
+            if (!known) return;
+        }
+
+        _searching = false;
+        _pageBeforeSearch = tag;
         switch (tag)
         {
             case "home":
@@ -112,11 +193,34 @@ public sealed partial class MainWindow : Window
                             break;
                         }
                 }
-                else if (tag.StartsWith("search:", StringComparison.Ordinal))
-                {
-                    ContentFrame.Navigate(typeof(CategoryPage), tag);
-                }
                 break;
+        }
+    }
+
+    private void ShowSearch(string query)
+    {
+        _searching = true;
+        ClearNavigationSelection();
+        // Update the page in place when it's already showing results.
+        // Navigating the frame on every pause in typing would throw away
+        // scroll state and risk pulling keyboard focus out of the search box.
+        if (ContentFrame.Content is CategoryPage page && page.IsSearch)
+            page.SetSearchQuery(query);
+        else
+            ContentFrame.Navigate(typeof(CategoryPage), "search:" + query);
+    }
+
+    private void ClearNavigationSelection()
+    {
+        if (NavView.SelectedItem == null) return;
+        _suppressSelection = true;
+        try
+        {
+            NavView.SelectedItem = null;
+        }
+        finally
+        {
+            _suppressSelection = false;
         }
     }
 
@@ -159,10 +263,34 @@ public sealed partial class MainWindow : Window
             NavigateTo(tag);
     }
 
+    // --------------------------------------------------------------- search
+
+    private void SearchBox_TextChanged(AutoSuggestBox sender, AutoSuggestBoxTextChangedEventArgs args)
+    {
+        if (args.Reason != AutoSuggestionBoxTextChangeReason.UserInput) return;
+        _searchTimer.Stop();
+        _searchTimer.Start();
+    }
+
     private void SearchBox_QuerySubmitted(AutoSuggestBox sender, AutoSuggestBoxQuerySubmittedEventArgs args)
     {
-        if (!string.IsNullOrWhiteSpace(args.QueryText))
-            NavigateTo("search:" + args.QueryText.Trim());
+        _searchTimer.Stop();
+        RunSearch(args.QueryText);
+    }
+
+    private void RunSearch(string? text)
+    {
+        var query = (text ?? "").Trim();
+        if (query.Length == 0)
+        {
+            // Clearing the box is how you leave search. Only move if search
+            // is what's on screen, since the text can also be cleared after
+            // the user has already clicked off to a category.
+            if (_searching)
+                NavigateTo(_pageBeforeSearch);
+            return;
+        }
+        ShowSearch(query);
     }
 
     public void ShowInfo(string title, string message, InfoBarSeverity severity)

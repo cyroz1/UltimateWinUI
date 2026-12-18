@@ -1,8 +1,11 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Navigation;
 using UltimateWinUI.Models;
@@ -24,6 +27,38 @@ public sealed partial class CategoryPage : Page
     private Category? _category;
     private string? _searchQuery;
     private bool _building;
+
+    /// <summary>
+    /// Dropdown choices the user has picked but not applied, by tweak id.
+    /// Cards are rebuilt from scratch whenever anything runs or detection
+    /// finishes, and a rebuilt dropdown used to go straight back to the
+    /// detected state, so starting one script quietly threw away every
+    /// other choice the user had lined up on the page. Static because the
+    /// page itself is recreated on navigation, and a choice shouldn't
+    /// evaporate for visiting Logs either.
+    /// </summary>
+    private static readonly Dictionary<string, string> Pending = new();
+
+    /// <summary>Controls on the current page by automation id, for focus restore.</summary>
+    private readonly Dictionary<string, Control> _controls = new();
+
+    // Focus to put back after a rebuild. Kept across a refresh where the
+    // control is disabled because its own script is running, so focus lands
+    // back on it when the script finishes instead of being lost for good.
+    private string? _focusId;
+    private FocusState _focusState = FocusState.Programmatic;
+
+    public bool IsSearch => _searchQuery != null;
+
+    /// <summary>Live search updates the page that's already on screen.</summary>
+    public void SetSearchQuery(string query)
+    {
+        _category = null;
+        _searchQuery = query;
+        // A new result set starts at the top. Keeping the old offset would
+        // drop the user into the middle of results they've never seen.
+        RefreshCards(preserveScroll: false);
+    }
 
     public CategoryPage()
     {
@@ -47,20 +82,25 @@ public sealed partial class CategoryPage : Page
         RefreshCards();
     }
 
-    public void RefreshCards()
+    public void RefreshCards(bool preserveScroll = true)
     {
         if (_building) return;
         _building = true;
         try
         {
+            CaptureFocus();
+            var offset = preserveScroll ? Scroller.VerticalOffset : 0;
+            _controls.Clear();
             RootPanel.Children.Clear();
 
             var title = _searchQuery != null ? $"Results for \"{_searchQuery}\"" : _category?.Name ?? "";
-            RootPanel.Children.Add(new TextBlock
+            var titleBlock = new TextBlock
             {
                 Text = title,
                 Style = (Style)Application.Current.Resources["PageTitleStyle"],
-            });
+            };
+            AutomationProperties.SetHeadingLevel(titleBlock, AutomationHeadingLevel.Level1);
+            RootPanel.Children.Add(titleBlock);
             if (_category != null)
             {
                 RootPanel.Children.Add(new TextBlock
@@ -73,18 +113,41 @@ public sealed partial class CategoryPage : Page
             }
 
             var tweaks = GetTweaks();
+            if (_searchQuery != null)
+            {
+                RootPanel.Children.Add(new TextBlock
+                {
+                    Text = tweaks.Count == 1 ? "1 tweak" : $"{tweaks.Count} tweaks",
+                    Style = (Style)Application.Current.Resources["CaptionStyle"],
+                    FontSize = 13,
+                    Margin = new Thickness(0, 0, 0, 12),
+                });
+            }
             if (tweaks.Count == 0)
             {
                 RootPanel.Children.Add(new TextBlock
                 {
-                    Text = "No tweaks match.",
+                    Text = _searchQuery != null
+                        ? "No tweaks match. Try fewer words, or a word from the description."
+                        : "No tweaks here.",
                     Style = (Style)Application.Current.Resources["CaptionStyle"],
                     Margin = new Thickness(0, 12, 0, 0),
                 });
-                return;
             }
-            foreach (var tweak in tweaks)
-                RootPanel.Children.Add(BuildCard(tweak));
+            else
+            {
+                foreach (var tweak in tweaks)
+                    RootPanel.Children.Add(BuildCard(tweak));
+            }
+
+            // Clearing the panel can clamp the scroll offset to the height
+            // of a page that briefly had nothing in it. Put it back once the
+            // new cards have been measured.
+            DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+            {
+                Scroller.ChangeView(null, offset, null, disableAnimation: true);
+                RestoreFocus();
+            });
         }
         finally
         {
@@ -92,21 +155,103 @@ public sealed partial class CategoryPage : Page
         }
     }
 
+    /// <summary>
+    /// Remembers which card control had keyboard focus. Focus outside the
+    /// cards, the search box above all, clears the memory rather than
+    /// storing it: the user moved deliberately, and a refresh must never
+    /// pull focus out of the box they're typing in.
+    /// </summary>
+    private void CaptureFocus()
+    {
+        if (XamlRoot == null) return;
+        var focused = FocusManager.GetFocusedElement(XamlRoot);
+        if (focused == null) return; // keep a control we're waiting to re-enable
+        if (focused is FrameworkElement element &&
+            AutomationProperties.GetAutomationId(element) is { Length: > 0 } id &&
+            _controls.ContainsKey(id))
+        {
+            _focusId = id;
+            _focusState = element is Control { FocusState: not FocusState.Unfocused } control
+                ? control.FocusState
+                : FocusState.Programmatic;
+        }
+        else
+        {
+            _focusId = null;
+        }
+    }
+
+    private void RestoreFocus()
+    {
+        if (_focusId == null) return;
+        if (!_controls.TryGetValue(_focusId, out var control))
+        {
+            _focusId = null; // filtered out of the results, nothing to return to
+            return;
+        }
+        if (!control.IsEnabled) return; // its script is running; retry next refresh
+        _focusId = null;
+        if (control.IsLoaded)
+            control.Focus(_focusState);
+        else
+            control.Loaded += FocusOnLoaded;
+
+        void FocusOnLoaded(object sender, RoutedEventArgs e)
+        {
+            control.Loaded -= FocusOnLoaded;
+            control.Focus(_focusState);
+        }
+    }
+
+    private void Register(Control control, string id, string name, string? helpText = null)
+    {
+        AutomationProperties.SetAutomationId(control, id);
+        AutomationProperties.SetName(control, name);
+        if (!string.IsNullOrWhiteSpace(helpText))
+            AutomationProperties.SetHelpText(control, helpText);
+        _controls[id] = control;
+    }
+
     private List<Tweak> GetTweaks()
     {
-        var list = new List<Tweak>();
         if (_searchQuery == null)
-        {
-            if (_category != null) list.AddRange(_category.Tweaks);
-            return list;
-        }
-        var q = _searchQuery.ToLowerInvariant();
+            return _category != null ? new List<Tweak>(_category.Tweaks) : new List<Tweak>();
+
+        // Every word has to match something, but not the same field, so
+        // "advanced defender" and "power plan windows" both work. The old
+        // search took the whole query as one substring of the name or the
+        // script path, which meant word order alone could return nothing
+        // and the descriptions the catalog carries weren't searchable at all.
+        var terms = _searchQuery.ToLowerInvariant()
+            .Split(new[] { ' ', '\t', '-', '_', '/', '\\', '&', ':', ',', '.' },
+                   StringSplitOptions.RemoveEmptyEntries);
+        if (terms.Length == 0) return new List<Tweak>();
+
+        var scored = new List<(Tweak Tweak, int Score)>();
         foreach (var cat in App.Catalog.Categories)
             foreach (var tweak in cat.Tweaks)
-                if (tweak.Name.ToLowerInvariant().Contains(q) ||
-                    tweak.Script.ToLowerInvariant().Contains(q))
-                    list.Add(tweak);
-        return list;
+            {
+                var name = tweak.Name.ToLowerInvariant();
+                var category = cat.Name.ToLowerInvariant();
+                var description = tweak.Description.ToLowerInvariant();
+                // Script path and option labels are worth matching, just not
+                // worth outranking a tweak that's actually called that.
+                var rest = (tweak.Script + " " +
+                            string.Join(" ", tweak.Options.Select(o => o.Label))).ToLowerInvariant();
+
+                var score = 0;
+                var matched = true;
+                foreach (var term in terms)
+                {
+                    if (name.Contains(term)) score += 4;
+                    else if (category.Contains(term)) score += 2;
+                    else if (description.Contains(term)) score += 1;
+                    else if (!rest.Contains(term)) { matched = false; break; }
+                }
+                if (matched) scored.Add((tweak, score));
+            }
+        // OrderByDescending is stable, so equal scores keep catalog order.
+        return scored.OrderByDescending(x => x.Score).Select(x => x.Tweak).ToList();
     }
 
     // ------------------------------------------------------------ card layout
@@ -129,6 +274,7 @@ public sealed partial class CategoryPage : Page
             Margin = new Thickness(0, 0, 14, 0),
             VerticalAlignment = VerticalAlignment.Center,
         };
+        AutomationProperties.SetAccessibilityView(icon, AccessibilityView.Raw); // decorative
         Grid.SetColumn(icon, 0);
         grid.Children.Add(icon);
 
@@ -159,6 +305,8 @@ public sealed partial class CategoryPage : Page
             if (index >= 0)
                 status = status.Replace(current, OptionLabels(tweak, options)[index]);
         }
+        if (Pending.TryGetValue(tweak.Id, out var pending) && pending != tweak.CurrentOptionLabel)
+            status += " · choice not applied yet";
         if (_searchQuery != null && tweak.Parent != null)
             status = tweak.Parent.Name + " · " + status;
         status += "  ·  " + tweak.Script;
@@ -195,7 +343,11 @@ public sealed partial class CategoryPage : Page
         };
         BuildControls(tweak, controlHost);
         if (tweak.IsBusy)
-            AddControl(controlHost, new ProgressRing { IsActive = true, Width = 22, Height = 22 });
+        {
+            var ring = new ProgressRing { IsActive = true, Width = 22, Height = 22 };
+            AutomationProperties.SetName(ring, $"{tweak.Name} is running");
+            AddControl(controlHost, ring);
+        }
         Grid.SetColumn(controlHost, 2);
         grid.Children.Add(controlHost);
 
@@ -205,12 +357,15 @@ public sealed partial class CategoryPage : Page
             Child = grid,
             Opacity = tweak.IsBusy ? 0.6 : 1.0,
         };
+        AutomationProperties.SetName(card, tweak.Name);
+        AutomationProperties.SetHelpText(card, status);
 
         // Below the breakpoint the controls drop under the text, the way the
         // Windows Settings app reflows its own cards. Dropdown rows need
         // more room than a lone Run button, so they stack sooner, and a
         // Check button next to the dropdown pushes it sooner still.
-        var breakpoint = tweak.Control != "dropdown" ? 420
+        var breakpoint = tweak.Control != "dropdown"
+            ? tweak.Options.Count > 1 ? 680 : 420
             : tweak.CheckOption != null ? 680 : 600;
         var stacked = false;
         card.SizeChanged += (_, e) =>
@@ -255,89 +410,129 @@ public sealed partial class CategoryPage : Page
 
     // ------------------------------------------------------------ controls
 
+    /// <summary>
+    /// Renders every option the catalog carries, exactly once.
+    ///
+    /// The old switch could drop options the current catalog happens not to
+    /// have: a "button" tweak rendered only ChoiceOptions[0], CheckOption
+    /// returns only the first check, an unrecognised kind fell out of
+    /// ChoiceOptions altogether, and a dropdown or button with no choice
+    /// options fell through to the actions branch and then got a second,
+    /// duplicate Check button on top. Checked against tweaks.json at
+    /// ac05bc3, none of that bites today (104 tweaks: 60 dropdowns, 27
+    /// single-option buttons, 17 single-option actions, 2 checks, both on
+    /// dropdowns), so this keeps today's cards identical and stops a
+    /// catalog regeneration from silently losing a control.
+    /// </summary>
     private void BuildControls(Tweak tweak, Grid host)
     {
         var enabled = !tweak.IsBusy;
-        switch (tweak.Control)
+        var rendered = new HashSet<TweakOption>();
+
+        if (tweak.Control == "dropdown" && tweak.ChoiceOptions.Count > 0)
         {
-            case "dropdown" when tweak.ChoiceOptions.Count > 0:
+            // Short labels, matched back to options by index. Feeding the
+            // ComboBox full labels like "Device Manager Power Savings &
+            // Wake: Off (Recommended)" is what blew up these rows: the
+            // control sized itself to the longest one and left the text
+            // column with nothing. The card already shows the tweak name,
+            // so the dropdown only needs the value.
+            var options = tweak.ChoiceOptions;
+            var combo = new ComboBox
             {
-                // Short labels, matched back to options by index. Feeding the
-                // ComboBox full labels like "Device Manager Power Savings &
-                // Wake: Off (Recommended)" is what blew up these rows: the
-                // control sized itself to the longest one and left the text
-                // column with nothing. The card already shows the tweak name,
-                // so the dropdown only needs the value.
-                var options = tweak.ChoiceOptions;
-                var combo = new ComboBox
-                {
-                    IsEnabled = enabled,
-                    HorizontalAlignment = HorizontalAlignment.Stretch,
-                };
-                foreach (var label in OptionLabels(tweak, options)) combo.Items.Add(label);
-                combo.SelectedIndex = options.FindIndex(o => o.Label == tweak.CurrentOptionLabel);
+                IsEnabled = enabled,
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+            };
+            Register(combo, tweak.Id + "|combo", $"{tweak.Name} option", tweak.Description);
+            foreach (var label in OptionLabels(tweak, options)) combo.Items.Add(label);
+            foreach (var option in options) rendered.Add(option);
+
+            // A choice the user lined up wins over the detected state.
+            // Detection finishing in the background shouldn't decide for them.
+            var wanted = Pending.TryGetValue(tweak.Id, out var pending)
+                ? pending
+                : tweak.CurrentOptionLabel;
+            combo.SelectedIndex = options.FindIndex(o => o.Label == wanted);
+
+            var apply = new Button { Content = "Apply" };
+            Register(apply, tweak.Id + "|apply", $"Apply selected option for {tweak.Name}");
+            // With nothing detected and nothing picked there's nothing to
+            // apply, and an enabled button that does nothing on click reads
+            // as a broken app.
+            void Sync()
+            {
+                apply.IsEnabled = enabled && combo.SelectedIndex >= 0;
                 // A few labels stay long even shortened, and the closed
                 // ComboBox clips them. The tooltip carries the full text.
-                void UpdateToolTip() => ToolTipService.SetToolTip(combo,
+                ToolTipService.SetToolTip(combo,
                     combo.SelectedIndex >= 0 ? options[combo.SelectedIndex].Label : null);
-                combo.SelectionChanged += (_, _) => UpdateToolTip();
-                UpdateToolTip();
-                var apply = new Button { Content = "Apply", IsEnabled = enabled };
-                apply.Click += async (_, _) =>
-                {
-                    if (combo.SelectedIndex >= 0 && combo.SelectedIndex < options.Count)
-                        await RunWithInputsAsync(tweak, options[combo.SelectedIndex]);
-                };
-                AddControl(host, combo, flexible: true);
-                AddControl(host, apply);
-                break;
             }
-            case "button" when tweak.ChoiceOptions.Count > 0:
+            combo.SelectionChanged += (_, _) =>
             {
-                var option = tweak.ChoiceOptions[0];
-                var btn = new Button { Content = ShortLabel(tweak, option), IsEnabled = enabled };
-                btn.Click += async (_, _) => await RunWithInputsAsync(tweak, option);
-                AddControl(host, btn);
-                break;
-            }
-            default: // actions: one button per option
+                if (combo.SelectedIndex >= 0 && combo.SelectedIndex < options.Count)
+                    Pending[tweak.Id] = options[combo.SelectedIndex].Label;
+                Sync();
+            };
+            Sync();
+            apply.Click += async (_, _) =>
             {
-                foreach (var option in tweak.Options)
-                {
-                    var btn = new Button { Content = ShortLabel(tweak, option), IsEnabled = enabled };
-                    var captured = option;
-                    btn.Click += async (_, _) => await RunWithInputsAsync(tweak, captured);
-                    AddControl(host, btn);
-                }
-                break;
+                // The combo items and this list were built together, in the
+                // same order, and the runner takes the option object itself.
+                // There's no id or label lookup in between to get wrong.
+                if (combo.SelectedIndex >= 0 && combo.SelectedIndex < options.Count)
+                    await RunWithInputsAsync(tweak, options[combo.SelectedIndex]);
+            };
+            AddControl(host, combo, flexible: true);
+            AddControl(host, apply);
+        }
+        else
+        {
+            // button, actions, and anything unrecognised: a button per
+            // option. Today's catalog gives each of these exactly one.
+            foreach (var option in tweak.Options)
+            {
+                AddOptionButton(tweak, host, option, enabled);
+                rendered.Add(option);
             }
+            return;
         }
 
-        // Scripts with a separate Check option get a Check button next to any control type.
-        if (tweak.Control != "actions" && tweak.CheckOption is { } check)
+        // Whatever the dropdown didn't cover, checks included.
+        foreach (var option in tweak.Options)
+            if (!rendered.Contains(option))
+                AddOptionButton(tweak, host, option, enabled);
+    }
+
+    private void AddOptionButton(Tweak tweak, Grid host, TweakOption option, bool enabled)
+    {
+        var label = option.Kind == "check" ? "Check" : ShortLabel(tweak, option);
+        var btn = new Button { Content = label, IsEnabled = enabled };
+        // "Check" and "Run" on their own tell a screen reader user nothing
+        // about which of the cards on the page they're about to run.
+        Register(btn, $"{tweak.Id}|option:{tweak.Options.IndexOf(option)}",
+                 $"{label} for {tweak.Name}", tweak.Description);
+        ToolTipService.SetToolTip(btn, option.Label);
+        btn.Click += async (_, _) =>
         {
-            var btn = new Button { Content = "Check", IsEnabled = enabled };
-            btn.Click += async (_, _) =>
-            {
-                await RunWithInputsAsync(tweak, check);
+            var outcome = await RunWithInputsAsync(tweak, option);
+            // A check's output is the whole point of running it, so a check
+            // that ran goes to Logs whether it came back clean or not. One
+            // the user cancelled didn't produce any output, and it shouldn't
+            // move them anywhere.
+            if (option.Kind == "check" && outcome != RunOutcome.Cancelled)
                 App.Window.NavigateTo("logs");
-            };
-            AddControl(host, btn);
-        }
+        };
+        AddControl(host, btn);
     }
 
     /// <summary>
     /// Some scripts ask for values (account name, USB drive letter, a game exe
     /// id). Collect them in a dialog and feed them to the script over stdin.
     /// </summary>
-    private async Task RunWithInputsAsync(Tweak tweak, TweakOption option)
+    private async Task<RunOutcome> RunWithInputsAsync(Tweak tweak, TweakOption option)
     {
         if (option.Inputs is not { Count: > 0 } prompts)
-        {
-            if (!await App.ApplyOptionAsync(tweak, option))
-                RefreshCards();
-            return;
-        }
+            return await FinishRunAsync(tweak, option, null);
 
         var panel = new StackPanel { Spacing = 10, MinWidth = 320 };
         var boxes = new List<TextBox>();
@@ -345,6 +540,7 @@ public sealed partial class CategoryPage : Page
         {
             panel.Children.Add(new TextBlock { Text = prompt, TextWrapping = TextWrapping.Wrap });
             var box = new TextBox();
+            AutomationProperties.SetName(box, prompt);
             boxes.Add(box);
             panel.Children.Add(box);
         }
@@ -357,16 +553,30 @@ public sealed partial class CategoryPage : Page
             DefaultButton = ContentDialogButton.Primary,
             XamlRoot = XamlRoot,
         };
+        // Cancelling changes nothing, so the page isn't rebuilt either. It
+        // used to be, which is one of the ways a lined-up dropdown choice
+        // and the user's place in the tab order went missing.
         if (await dialog.ShowAsync() != ContentDialogResult.Primary)
-        {
-            RefreshCards();
-            return;
-        }
+            return RunOutcome.Cancelled;
 
+        // Answers stay in prompt order; the script reads them off stdin in
+        // the order it asked for them.
         var answers = new List<string>();
         foreach (var box in boxes) answers.Add(box.Text.Trim());
-        if (!await App.ApplyOptionAsync(tweak, option, answers))
-            RefreshCards();
+        return await FinishRunAsync(tweak, option, answers);
+    }
+
+    private static async Task<RunOutcome> FinishRunAsync(
+        Tweak tweak, TweakOption option, List<string>? answers)
+    {
+        var outcome = await App.ApplyOptionAsync(tweak, option, answers);
+        // Applied cleanly, so the card can go back to showing the real
+        // detected or applied state. A failure keeps the choice for a retry,
+        // and a check never clears a dropdown choice it didn't touch.
+        if (outcome == RunOutcome.Succeeded && option.Kind != "check" &&
+            Pending.TryGetValue(tweak.Id, out var pending) && pending == option.Label)
+            Pending.Remove(tweak.Id);
+        return outcome;
     }
 
     /// <summary>"Power Plan: On (Recommended)" -> "On (Recommended)" when it just repeats the tweak name.</summary>

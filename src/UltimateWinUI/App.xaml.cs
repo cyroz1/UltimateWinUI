@@ -7,6 +7,19 @@ using UltimateWinUI.Services;
 
 namespace UltimateWinUI;
 
+/// <summary>
+/// How a run ended. Cancelled has to be its own answer: it used to share
+/// "false" with a script that ran and reported errors, so a Check the user
+/// backed out of still threw them onto the Logs page, and a failed run
+/// couldn't be told apart from one that never happened.
+/// </summary>
+public enum RunOutcome
+{
+    Cancelled,
+    Succeeded,
+    Failed,
+}
+
 public partial class App : Application
 {
     public static CatalogDoc Catalog { get; private set; } = null!;
@@ -56,7 +69,7 @@ public partial class App : Application
     /// Shared apply pipeline used by every tweak control: optional Advanced
     /// confirmation, optional restore point, hidden run, state save, re-detect.
     /// </summary>
-    public static async Task<bool> ApplyOptionAsync(Tweak tweak, TweakOption option, System.Collections.Generic.IReadOnlyList<string>? inputs = null)
+    public static async Task<RunOutcome> ApplyOptionAsync(Tweak tweak, TweakOption option, System.Collections.Generic.IReadOnlyList<string>? inputs = null)
     {
         var highRiskConfirmation = tweak.Risk == "high" && Settings.ConfirmAdvanced && option.Kind == "apply";
         var scriptConfirmation = !string.IsNullOrWhiteSpace(option.ConfirmationMessage);
@@ -106,7 +119,7 @@ public partial class App : Application
                 XamlRoot = Window.Content.XamlRoot,
             };
             if (await dialog.ShowAsync() != ContentDialogResult.Primary)
-                return false;
+                return RunOutcome.Cancelled;
         }
 
         tweak.IsBusy = true;
@@ -135,7 +148,7 @@ public partial class App : Application
                 exit == 0 ? "Done. Some tweaks only take full effect after a restart."
                           : "Done, but the script reported errors. Open Logs for details.",
                 exit == 0 ? InfoBarSeverity.Success : InfoBarSeverity.Warning);
-            return exit == 0;
+            return exit == 0 ? RunOutcome.Succeeded : RunOutcome.Failed;
         }
         finally
         {

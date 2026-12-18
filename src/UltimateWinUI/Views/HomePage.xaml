@@ -6,30 +6,43 @@
     xmlns:models="using:UltimateWinUI.Models">
     <ScrollViewer>
         <StackPanel Margin="24,8,24,24">
-            <TextBlock Text="Home" Style="{StaticResource PageTitleStyle}" />
+            <TextBlock Text="Home" Style="{StaticResource PageTitleStyle}" AutomationProperties.HeadingLevel="Level1" />
             <TextBlock Style="{StaticResource CaptionStyle}" FontSize="13"
                        Text="The FR33THY Ultimate tweak library as a native settings app. Every tweak runs hidden, states are detected from the registry where the scripts allow it, and everything the app applies is remembered across restarts." />
 
-            <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,16,0,0">
-                <Border Style="{StaticResource TweakCardStyle}" Width="180" Margin="0">
+            <!-- A Grid with star columns capped at 180, not a horizontal
+                 StackPanel of fixed 180px cards. The StackPanel measured its
+                 children with unlimited width, so the row stayed 556px wide
+                 whatever the window did and the third card clipped off the
+                 right edge at ordinary sizes (expanded pane plus page
+                 margins leave less than that well before the window feels
+                 narrow). Star columns share what there is, and the captions
+                 already wrap. -->
+            <Grid ColumnSpacing="8" Margin="0,16,0,0" HorizontalAlignment="Left">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" MaxWidth="180" />
+                    <ColumnDefinition Width="*" MaxWidth="180" />
+                    <ColumnDefinition Width="*" MaxWidth="180" />
+                </Grid.ColumnDefinitions>
+                <Border x:Name="TweakCountCard" Grid.Column="0" Style="{StaticResource TweakCardStyle}" Margin="0">
                     <StackPanel>
                         <TextBlock x:Name="TweakCountText" FontSize="24" FontWeight="SemiBold" Text="0" />
                         <TextBlock Text="Tweaks" Style="{StaticResource CaptionStyle}" />
                     </StackPanel>
                 </Border>
-                <Border Style="{StaticResource TweakCardStyle}" Width="180" Margin="0">
+                <Border x:Name="DetectedCountCard" Grid.Column="1" Style="{StaticResource TweakCardStyle}" Margin="0">
                     <StackPanel>
                         <TextBlock x:Name="DetectedCountText" FontSize="24" FontWeight="SemiBold" Text="0" />
                         <TextBlock Text="States detected live" Style="{StaticResource CaptionStyle}" />
                     </StackPanel>
                 </Border>
-                <Border Style="{StaticResource TweakCardStyle}" Width="180" Margin="0">
+                <Border x:Name="AppliedCountCard" Grid.Column="2" Style="{StaticResource TweakCardStyle}" Margin="0">
                     <StackPanel>
                         <TextBlock x:Name="AppliedCountText" FontSize="24" FontWeight="SemiBold" Text="0" />
                         <TextBlock Text="Applied through the app" Style="{StaticResource CaptionStyle}" />
                     </StackPanel>
                 </Border>
-            </StackPanel>
+            </Grid>
 
             <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,16,0,0">
                 <Button Content="Re-detect all states" Click="Redetect_Click" />
@@ -37,7 +50,7 @@
             </StackPanel>
 
             <TextBlock Text="Categories" Style="{StaticResource SectionHeaderStyle}" />
-            <GridView x:Name="CategoryGrid" SelectionMode="None">
+            <GridView x:Name="CategoryGrid" SelectionMode="None" AutomationProperties.Name="Categories">
                 <GridView.Resources>
                     <ResourceDictionary>
                         <SolidColorBrush x:Key="GridViewItemBackgroundPointerOver" Color="Transparent" />
@@ -47,7 +60,7 @@
                 <GridView.ItemTemplate>
                     <DataTemplate x:DataType="models:Category">
                         <Button Click="CategoryButton_Click"
-                                AutomationProperties.Name="{x:Bind Name}"
+                                AutomationProperties.Name="{x:Bind Name}" AutomationProperties.HelpText="{x:Bind Description}"
                                 Background="Transparent" BorderThickness="0" Padding="0"
                                 HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch">
                             <Button.Resources>
@@ -58,7 +71,7 @@
                             </Button.Resources>
                             <Border Style="{StaticResource TweakCardStyle}" Width="250" Margin="0,0,8,8">
                                 <StackPanel Spacing="6">
-                                    <FontIcon Glyph="{x:Bind IconGlyph}" FontSize="20" HorizontalAlignment="Left" />
+                                    <FontIcon Glyph="{x:Bind IconGlyph}" FontSize="20" HorizontalAlignment="Left" AutomationProperties.AccessibilityView="Raw" />
                                     <TextBlock Text="{x:Bind Name}" FontWeight="SemiBold" FontSize="14" />
                                     <TextBlock Text="{x:Bind Description}" Style="{StaticResource CaptionStyle}" />
                                 </StackPanel>
