@@ -190,9 +190,10 @@ jobs:
           foreach ($file in @('UltimateWinUI.exe', 'Assets/tweaks.json', 'unins000.exe')) {
             if (-not (Test-Path (Join-Path $appDir $file))) { throw "Installed tree is missing $file" }
           }
-          $uninstallKey = Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall' |
-            Where-Object { $_.GetValue('DisplayName') -eq 'UltimateWinUI' }
-          if (-not $uninstallKey) { throw 'No uninstall registry entry for UltimateWinUI' }
+          # By AppId, since Inno's DisplayName carries the version.
+          $uninstallKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{8F3B0C6A-9A41-4E2E-B5E7-3C2D1A0F9E77}_is1'
+          if (-not (Test-Path $uninstallKey)) { throw 'No uninstall registry entry for UltimateWinUI' }
+          Write-Host "Uninstall entry: $((Get-ItemProperty $uninstallKey).DisplayName)"
           Assert-Restricted $dataDir $true
           Assert-Restricted (Join-Path $dataDir 'work') $false
           Assert-Restricted (Join-Path $dataDir 'Staging') $false
