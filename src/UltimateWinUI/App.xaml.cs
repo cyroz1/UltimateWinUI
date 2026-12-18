@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Threading;
@@ -9,6 +10,22 @@ using UltimateWinUI.Models;
 using UltimateWinUI.Services;
 
 namespace UltimateWinUI;
+
+/// <summary>
+/// How a run ended. Cancelled has to be its own answer: it used to share
+/// "false" with a script that ran and reported errors, so a Check the user
+/// backed out of still threw them onto the Logs page, and a failed run
+/// couldn't be told apart from one that never happened. Interrupted is
+/// separate again: the script did start and the user stopped it, so it may
+/// have partly applied and its log is worth showing.
+/// </summary>
+public enum RunOutcome
+{
+    Cancelled,
+    Succeeded,
+    Failed,
+    Interrupted,
+}
 
 public partial class App : Application
 {
@@ -133,13 +150,24 @@ public partial class App : Application
     [DllImport("wtsapi32.dll")]
     private static extern void WTSFreeMemory(IntPtr memory);
 
+    // Runs in flight, by tweak id, so the Cancel button on a busy card can
+    // stop its own script without touching one queued behind it. Only the
+    // UI thread adds, cancels or removes entries.
+    private static readonly Dictionary<string, CancellationTokenSource> _runs = new();
+
+    public static void CancelRun(string tweakId)
+    {
+        if (_runs.TryGetValue(tweakId, out var run))
+            run.Cancel();
+    }
+
     /// <summary>
     /// Shared apply pipeline used by every tweak control: the option's own
     /// risk text, an optional restore point that has to actually exist, a
     /// hidden run, and a verdict based on what the script reported rather
     /// than on its exit code alone.
     /// </summary>
-    public static async Task<bool> ApplyOptionAsync(Tweak tweak, TweakOption option, System.Collections.Generic.IReadOnlyList<string>? inputs = null)
+    public static async Task<RunOutcome> ApplyOptionAsync(Tweak tweak, TweakOption option, System.Collections.Generic.IReadOnlyList<string>? inputs = null)
     {
         // The ARM64 body of a no-op explains why there's no equivalent, and
         // a few of them open the right Windows page instead. Running it is
@@ -183,15 +211,23 @@ public partial class App : Application
                 XamlRoot = Window.Content.XamlRoot,
             };
             if (await dialog.ShowAsync() != ContentDialogResult.Primary)
-                return false;
+                return RunOutcome.Cancelled;
         }
 
+        if (_runs.ContainsKey(tweak.Id))
+            return RunOutcome.Cancelled;
+        using var cancellation = new CancellationTokenSource();
+        _runs[tweak.Id] = cancellation;
         tweak.IsBusy = true;
         Window.RefreshCurrentPage();
         try
         {
+            // Cancelling during the restore point doesn't kill
+            // Checkpoint-Computer mid-flight; the point finishes, and then
+            // the tweak itself simply never starts.
             if (!noop && Settings.CreateRestorePointBeforeApply && option.Kind == "apply" &&
-                !await Runner.CreateRestorePointAsync())
+                !await Runner.CreateRestorePointAsync() &&
+                !cancellation.IsCancellationRequested)
             {
                 var proceed = new ContentDialog
                 {
@@ -207,22 +243,44 @@ public partial class App : Application
                     XamlRoot = Window.Content.XamlRoot,
                 };
                 if (await proceed.ShowAsync() != ContentDialogResult.Primary)
-                    return false;
+                    return RunOutcome.Cancelled;
             }
 
-            var result = await Runner.RunOptionAsync(tweak, option, inputs);
+            var result = await Runner.RunOptionAsync(tweak, option, inputs, cancellation.Token);
+            if (result.CancelledBeforeStart)
+            {
+                Window.ShowInfo($"{tweak.Name}: cancelled before it started",
+                    "The script never ran, so it changed nothing. A restore point " +
+                    "taken first, if you have that setting on, is still there.",
+                    InfoBarSeverity.Informational);
+                return RunOutcome.Cancelled;
+            }
+            if (result.Cancelled)
+            {
+                // No state is saved for a stopped script, because the app
+                // has no evidence about how far it got. Re-detecting lets a
+                // complete registry signature speak if it can.
+                await Task.Run(() => Detector.Detect(tweak, Store));
+                Window.ShowInfo($"{tweak.Name}: cancelled, and it may have partly applied",
+                    "The app killed the PowerShell process tree, but everything the " +
+                    "script did before that moment is still done, and a restart or " +
+                    "Safe Mode step it already scheduled is still scheduled. No " +
+                    "state was recorded. The Logs page shows how far the output got.",
+                    InfoBarSeverity.Warning);
+                return RunOutcome.Interrupted;
+            }
             if (result.Launched)
             {
                 Window.ShowInfo($"{tweak.Name}: {option.Label}", "Opened. Nothing was changed.",
                     InfoBarSeverity.Informational);
-                return true;
+                return RunOutcome.Succeeded;
             }
             if (noop)
             {
                 Window.ShowInfo($"{tweak.Name} isn't available on ARM64",
                     "The script explained why in the Logs page and changed nothing, so the app " +
                     "didn't record any state for it.", InfoBarSeverity.Informational);
-                return true;
+                return RunOutcome.Succeeded;
             }
             if (option.Kind != "apply")
             {
@@ -231,7 +289,7 @@ public partial class App : Application
                     clean ? "Finished. The output is in the Logs page."
                           : $"Finished with {ErrorPhrase(result)}. The output is in the Logs page.",
                     clean ? InfoBarSeverity.Success : InfoBarSeverity.Warning);
-                return clean;
+                return clean ? RunOutcome.Succeeded : RunOutcome.Failed;
             }
 
             var verified = false;
@@ -273,16 +331,22 @@ public partial class App : Application
                     "The app couldn't confirm the change, so it hasn't recorded it as applied. " +
                     "Open the Logs page to see what the script actually said.",
                     InfoBarSeverity.Warning);
-            return result.Clean || verified;
+            // A clean script whose registry signature doesn't match didn't
+            // take, whatever its exit code said, so the dropdown keeps the
+            // choice for a retry instead of clearing it as a success.
+            return verified || (result.Clean && !option.HasSignature)
+                ? RunOutcome.Succeeded
+                : RunOutcome.Failed;
         }
         catch (Exception ex)
         {
             Log.Write($"{tweak.Name} could not run: {ex}");
             Window.ShowInfo($"{tweak.Name} couldn't run", ex.Message, InfoBarSeverity.Error);
-            return false;
+            return RunOutcome.Failed;
         }
         finally
         {
+            _runs.Remove(tweak.Id);
             tweak.IsBusy = false;
             Window.RefreshCurrentPage();
         }

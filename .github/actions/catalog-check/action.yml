@@ -1,0 +1,46 @@
+name: Catalog matches generator output
+description: >-
+  Regenerates tweaks.json from the bundled scripts and fails if the
+  committed catalog differs. Shared by the build check and the release
+  workflow.
+
+runs:
+  using: composite
+  steps:
+    # Pinned to a minor, not '3.x': the check compares bytes, so it
+    # should not start failing (or passing) because the runner moved to
+    # a Python whose json or regex output differs.
+    - name: Set up Python
+      uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+      with:
+        python-version: '3.12'
+
+    # The committed catalog must be exactly what the generator produces
+    # from the bundled scripts, so a hand-edited or stale tweaks.json
+    # (including its upstream provenance fields) blocks the build.
+    - name: Regenerate catalog and compare
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/regen/scripts"
+        python3 tools/catalog_gen.py \
+          src/UltimateWinUI/Assets/Scripts \
+          "$RUNNER_TEMP/regen/scripts" \
+          "$RUNNER_TEMP/regen/tweaks.json"
+        if ! cmp -s "$RUNNER_TEMP/regen/tweaks.json" src/UltimateWinUI/Assets/tweaks.json; then
+          echo "::error::src/UltimateWinUI/Assets/tweaks.json does not match a regeneration from Assets/Scripts. Re-run tools/catalog_gen.py and commit the result."
+          diff <(python3 -m json.tool src/UltimateWinUI/Assets/tweaks.json) \
+               <(python3 -m json.tool "$RUNNER_TEMP/regen/tweaks.json") | head -n 100 || true
+          exit 1
+        fi
+
+    # The regeneration itself, kept when the comparison fails. Fixing a
+    # byte mismatch by hand from a truncated diff is how catalogs drift
+    # further; this artifact is the exact file the generator produced.
+    - name: Keep the regeneration when it differs
+      if: failure()
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: regenerated-catalog
+        path: ${{ runner.temp }}/regen/tweaks.json
+        if-no-files-found: ignore
+        retention-days: 7

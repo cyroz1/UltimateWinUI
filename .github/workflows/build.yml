@@ -20,28 +20,11 @@ jobs:
       - name: Check out source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Set up Python
-        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-        with:
-          python-version: '3.x'
-
-      # The committed catalog must be exactly what the generator produces
-      # from the bundled scripts, so a hand-edited or stale tweaks.json
-      # (including its upstream provenance fields) blocks the release.
+      # Same check the build check runs on every push and pull request.
+      # It stays here as well, because a tag can point at a commit that
+      # never went through either.
       - name: Regenerate catalog and compare
-        shell: bash
-        run: |
-          mkdir -p "$RUNNER_TEMP/regen/scripts"
-          python3 tools/catalog_gen.py \
-            src/UltimateWinUI/Assets/Scripts \
-            "$RUNNER_TEMP/regen/scripts" \
-            "$RUNNER_TEMP/regen/tweaks.json"
-          if ! cmp -s "$RUNNER_TEMP/regen/tweaks.json" src/UltimateWinUI/Assets/tweaks.json; then
-            echo "::error::src/UltimateWinUI/Assets/tweaks.json does not match a regeneration from Assets/Scripts. Re-run tools/catalog_gen.py and commit the result."
-            diff <(python3 -m json.tool src/UltimateWinUI/Assets/tweaks.json) \
-                 <(python3 -m json.tool "$RUNNER_TEMP/regen/tweaks.json") | head -n 100 || true
-            exit 1
-          fi
+        uses: ./.github/actions/catalog-check
 
   build-installer:
     name: Build ${{ matrix.arch }} installer
@@ -49,6 +32,9 @@ jobs:
     runs-on: windows-latest
     permissions:
       contents: read
+      # For the provenance attestation below, and nothing else.
+      id-token: write
+      attestations: write
     strategy:
       fail-fast: false
       matrix:
@@ -72,11 +58,11 @@ jobs:
         with:
           dotnet-version: 8.0.x
 
-      # Pinned so a compromised or changed package cannot silently alter
-      # the installer toolchain between releases.
-      - name: Install Inno Setup 6
-        shell: pwsh
-        run: choco install innosetup --version=6.2.1 --yes --no-progress
+      # Pinned to 6.7.1, and the action asserts ISCC really reports that
+      # version. See .github/actions/setup-inno for why the old 6.2.1 pin
+      # never actually built anything.
+      - name: Set up Inno Setup
+        uses: ./.github/actions/setup-inno
 
       - name: Publish and create installer
         shell: pwsh
@@ -105,9 +91,7 @@ jobs:
             --output $publishDir
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
-          if (-not (Test-Path $iscc)) { throw "Inno Setup compiler not found at $iscc" }
-          & $iscc `
+          & $env:ISCC `
             "/DAppVersion=$version" `
             "/DPublishDir=$publishDir" `
             "/DOutName=UltimateWinUI-$env:ARCH-Setup-$version" `
@@ -131,6 +115,17 @@ jobs:
             "$hash  $($_.Name)" | Out-File -FilePath (Join-Path $installerDir "SHA256SUMS-$env:ARCH.txt") -Encoding ascii -Append
           }
 
+      # Signed provenance tying these exact installer bytes to this
+      # workflow run and commit, verifiable with
+      # `gh attestation verify <installer> --repo cyroz1/UltimateWinUI`.
+      # It is not code signing and does not make SmartScreen happy; it
+      # answers "where did this file come from", which a checksum
+      # published next to the file cannot.
+      - name: Attest installer provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-path: artifacts/installers/*.exe
+
       - name: Upload installer
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -145,8 +140,12 @@ jobs:
     name: Publish GitHub release
     needs: build-installer
     runs-on: ubuntu-latest
-    # Releases require a human approval in the "release" environment
-    # before anything is published.
+    # The job names a "release" environment, but that environment has no
+    # protection rules configured in the repo settings (it did not exist
+    # at all as of this audit, and GitHub creates a referenced environment
+    # empty), so it does not gate anything today: pushing a tag publishes.
+    # The reference stays so adding required reviewers in Settings >
+    # Environments is all it takes to make it a real approval gate.
     environment: release
     permissions:
       contents: write
@@ -169,6 +168,12 @@ jobs:
         shell: bash
         run: |
           version="${GITHUB_REF_NAME#v}"
+          # A tag like v1.1.0-rc.1 publishes as a prerelease, so it does
+          # not become the release the repo offers people by default.
+          release_flags=()
+          if [[ "$version" == *-* ]]; then
+            release_flags+=(--prerelease)
+          fi
           expected_x64="UltimateWinUI-x64-Setup-${version}.exe"
           expected_arm64="UltimateWinUI-arm64-Setup-${version}.exe"
           mapfile -t installers < <(find artifacts -maxdepth 1 -type f -name '*.exe' -printf '%f\n' | sort)
@@ -234,7 +239,8 @@ jobs:
             gh release edit "$GITHUB_REF_NAME" \
               --repo "$GITHUB_REPOSITORY" \
               --title "UltimateWinUI $GITHUB_REF_NAME" \
-              --notes-file release-notes.md
+              --notes-file release-notes.md \
+              "${release_flags[@]}"
             gh release upload "$GITHUB_REF_NAME" \
               "artifacts/$expected_x64" \
               "artifacts/$expected_arm64" \
@@ -247,5 +253,6 @@ jobs:
               "artifacts/SHA256SUMS.txt" \
               --repo "$GITHUB_REPOSITORY" \
               --title "UltimateWinUI $GITHUB_REF_NAME" \
-              --notes-file release-notes.md
+              --notes-file release-notes.md \
+              "${release_flags[@]}"
           fi

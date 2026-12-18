@@ -22,7 +22,16 @@ namespace UltimateWinUI.Services;
 /// at half of what it tried and still exit 0; this is the number that says so.
 /// </param>
 /// <param name="Launched">A launch option: something opened, nothing changed.</param>
-public sealed record RunResult(int ExitCode, int ErrorCount, bool Launched = false)
+/// <param name="Cancelled">
+/// The user stopped it. When the script had already started, everything it
+/// did before the process tree was killed is still done.
+/// </param>
+/// <param name="CancelledBeforeStart">
+/// Cancelled while queued or before PowerShell started, so the script
+/// never ran at all.
+/// </param>
+public sealed record RunResult(int ExitCode, int ErrorCount, bool Launched = false,
+                               bool Cancelled = false, bool CancelledBeforeStart = false)
 {
     public bool Clean => ExitCode == 0 && ErrorCount == 0;
 }
@@ -68,8 +77,11 @@ public sealed class Runner
     }
 
     public async Task<RunResult> RunOptionAsync(
-        Tweak tweak, TweakOption option, IReadOnlyList<string>? inputs = null)
+        Tweak tweak, TweakOption option, IReadOnlyList<string>? inputs = null,
+        CancellationToken token = default)
     {
+        if (token.IsCancellationRequested)
+            return new RunResult(-1, -1, Cancelled: true, CancelledBeforeStart: true);
         if (option.Kind == "launch" && !(IsArm64 && option.Arm64Noop))
         {
             Launch(option);
@@ -81,9 +93,19 @@ public sealed class Runner
 
         if (_gate.CurrentCount == 0)
             _log.Write($"{tweak.Name} is queued behind the script that's already running.");
-        await _gate.WaitAsync();
         try
         {
+            await _gate.WaitAsync(token);
+        }
+        catch (OperationCanceledException)
+        {
+            _log.Write($"{tweak.Name} was cancelled while it was queued. It never ran.");
+            return new RunResult(-1, -1, Cancelled: true, CancelledBeforeStart: true);
+        }
+        try
+        {
+            if (token.IsCancellationRequested)
+                return new RunResult(-1, -1, Cancelled: true, CancelledBeforeStart: true);
             var body = IsArm64 && option.Arm64Body != null ? option.Arm64Body : option.Body;
             if (IsArm64 && option.Arm64Body != null)
                 _log.Write(option.Arm64Noop
@@ -91,8 +113,13 @@ public sealed class Runner
                     : "Using the ARM64 variant of this script (native ARM64 payload).");
             _log.Write($"--- {tweak.Name} -> {option.Label} ---");
             var result = await RunScriptAsync(
-                $"{Sanitize(tweak.Id)}-{Sanitize(option.Label)}.ps1", Wrap(body), inputs);
-            _log.Write(result.ErrorCount < 0
+                $"{Sanitize(tweak.Id)}-{Sanitize(option.Label)}.ps1", Wrap(body), inputs, token);
+            if (result.Cancelled)
+                _log.Write(result.CancelledBeforeStart
+                    ? $"--- {tweak.Name} was cancelled before PowerShell started ---"
+                    : $"--- {tweak.Name} was cancelled by the user; the script may have partly applied ---");
+            else
+                _log.Write(result.ErrorCount < 0
                 ? $"--- {tweak.Name} finished (exit {result.ExitCode}, no error report; the script may have restarted the PC) ---"
                 : $"--- {tweak.Name} finished (exit {result.ExitCode}, {result.ErrorCount} errors) ---");
             return result;
@@ -218,7 +245,8 @@ public sealed class Runner
     }
 
     private async Task<RunResult> RunScriptAsync(
-        string fileName, string script, IReadOnlyList<string>? inputs)
+        string fileName, string script, IReadOnlyList<string>? inputs,
+        CancellationToken token = default)
     {
         var runDir = Path.Combine(_workDir, $"run-{Guid.NewGuid():N}");
         Directory.CreateDirectory(runDir);
@@ -234,7 +262,7 @@ public sealed class Runner
             await using var hold = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
             using (var sha = SHA256.Create())
                 _log.Write($"Staged script SHA256: {Convert.ToHexString(sha.ComputeHash(hold))}");
-            return await RunPowerShellHiddenAsync(path, runDir, inputs);
+            return await RunPowerShellHiddenAsync(path, runDir, inputs, token);
         }
         finally
         {
@@ -364,8 +392,11 @@ public sealed class Runner
     }
 
     private async Task<RunResult> RunPowerShellHiddenAsync(
-        string scriptPath, string runDir, IReadOnlyList<string>? inputs = null)
+        string scriptPath, string runDir, IReadOnlyList<string>? inputs = null,
+        CancellationToken token = default)
     {
+        if (token.IsCancellationRequested)
+            return new RunResult(-1, -1, Cancelled: true, CancelledBeforeStart: true);
         // The full path, not "powershell.exe": PATH is user-writable in
         // places, and this process is elevated.
         var powershell = Path.Combine(
@@ -421,6 +452,18 @@ public sealed class Runner
             return new RunResult(-1, -1);
         }
 
+        // Cancellation kills the whole tree, not just PowerShell: the
+        // script may have started a driver installer or a cleanup tool,
+        // and leaving that running wouldn't be cancelling anything the
+        // user cares about. Registering after Start means a cancel that
+        // landed during startup fires this immediately. Work the script
+        // already scheduled elsewhere, a Safe Mode RunOnce entry say, is
+        // not in the tree and stays scheduled; the UI says so.
+        using var killOnCancel = token.Register(() =>
+        {
+            try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+        });
+
         try
         {
             if (inputs != null)
@@ -445,7 +488,14 @@ public sealed class Runner
         if (await Task.WhenAny(pipes, Task.Delay(TimeSpan.FromSeconds(5))) != pipes)
             _log.Write("PowerShell exited but a child process is still holding its " +
                        "output pipes, so the app stopped waiting for more log lines.");
-        return new RunResult(proc.ExitCode, errorCount);
+        // An error report means the body ran to its end before the kill
+        // landed, so a cancel clicked in the last instant still counts as
+        // the finished run it actually was.
+        var cancelled = token.IsCancellationRequested && errorCount < 0;
+        if (cancelled)
+            _log.Write("Cancelled. The PowerShell process tree was killed, and " +
+                       "whatever the script did before that is still done.");
+        return new RunResult(proc.ExitCode, errorCount, Cancelled: cancelled);
     }
 
     private static string Sanitize(string value)
