@@ -3,3 +3,5 @@ obj/
 artifacts/
 screenshots/
 *.user
+__pycache__/
+*.pyc
