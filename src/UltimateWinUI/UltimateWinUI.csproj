@@ -8,6 +8,13 @@
     <Platforms>x64;arm64</Platforms>
     <RuntimeIdentifiers>win-x64;win-arm64</RuntimeIdentifiers>
     <UseWinUI>true</UseWinUI>
+    <!-- The app is unpackaged, but this is not removable: it is what brings
+         in the Windows SDK build tools that supply the PRI resource tasks
+         (Microsoft.Build.Packaging.Pri.Tasks) the Windows App SDK targets
+         call during publish. Without it the build looks for that assembly
+         inside the .NET SDK, does not find it, and fails with MSB4062.
+         Verified in CI on 2026-12-18, on both the 8.0 and 11.0 SDKs. -->
+    <EnableMsixTooling>true</EnableMsixTooling>
     <WindowsPackageType>None</WindowsPackageType>
     <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
     <SelfContained>true</SelfContained>
