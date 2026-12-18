@@ -1,5 +1,7 @@
+using System;
 using System.Diagnostics;
 using System.IO;
+using System.Reflection;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using UltimateWinUI.Services;
@@ -21,7 +23,33 @@ public sealed partial class SettingsPage : Page
             "Dark" => 2,
             _ => 0,
         };
+        VersionText.Text = ("UltimateWinUI " + AppVersion()).TrimEnd();
         _loading = false;
+    }
+
+    /// <summary>
+    /// The version the build was actually stamped with. The About card used
+    /// to hardcode "1.0.4", which no release step ever updated, so every
+    /// release after that would have lied about itself. The release workflow
+    /// already passes the tag through as -p:Version, so reading it back off
+    /// the assembly is the whole fix and no workflow change is needed. A
+    /// local build shows the csproj default, which is honest enough for a
+    /// build nobody released.
+    /// </summary>
+    private static string AppVersion()
+    {
+        var assembly = Assembly.GetExecutingAssembly();
+        // Informational version keeps any prerelease suffix the tag carried,
+        // where AssemblyVersion is numbers only. The SDK may append
+        // "+<commit>", which isn't part of the version anyone needs here.
+        var informational = assembly
+            .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+        if (!string.IsNullOrWhiteSpace(informational))
+        {
+            var plus = informational.IndexOf('+');
+            return plus > 0 ? informational[..plus] : informational;
+        }
+        return assembly.GetName().Version?.ToString(3) ?? "";
     }
 
     private void RestorePointToggle_Toggled(object sender, RoutedEventArgs e)

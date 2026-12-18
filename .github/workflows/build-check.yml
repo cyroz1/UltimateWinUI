@@ -1,9 +1,14 @@
 name: Build check
 
 # The release workflow only runs on tags, which is how a commit that had
-# never compiled (bd465bd) sat on main undetected. This builds the app on
-# every push to main and every pull request, so a C# or XAML error shows up
-# on the commit that introduced it instead of at the next release.
+# never compiled (bd465bd) sat on main undetected. This runs on every push
+# to main and every pull request, and it checks everything a release would
+# check: the catalog still matches the generator, the app publishes for
+# both architectures, and Inno Setup can actually compile the installer
+# from that publish output. That last one matters because the release
+# workflow pinned an Inno Setup too old to understand the installer's own
+# architecture settings, and nothing noticed until an audit did, since
+# the only place ISCC ever ran was a tag build.
 
 on:
   push:
@@ -17,8 +22,20 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  catalog-check:
+    name: Catalog matches generator output
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Regenerate catalog and compare
+        uses: ./.github/actions/catalog-check
+
   build:
-    name: Build ${{ matrix.platform }}
+    name: Build ${{ matrix.platform }} app and installer
     runs-on: windows-latest
     permissions:
       contents: read
@@ -26,10 +43,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: x64
+          - arch: x64
+            platform: x64
             runtime: win-x64
-          - platform: arm64
+            allowed_arch: x64compatible
+            install_mode: x64compatible
+          - arch: arm64
+            platform: arm64
             runtime: win-arm64
+            allowed_arch: arm64
+            install_mode: arm64
     steps:
       - name: Check out source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -39,6 +62,204 @@ jobs:
         with:
           dotnet-version: 8.0.x
 
-      - name: Build
+      - name: Set up Inno Setup
+        uses: ./.github/actions/setup-inno
+
+      # A publish rather than a plain build, because publish is what the
+      # installer consumes and it exercises the self-contained runtime
+      # and asset copying that a build alone does not. The version is a
+      # placeholder; only tag builds produce installers anyone sees, and
+      # this one is thrown away with the runner.
+      - name: Publish and compile installer
         shell: pwsh
-        run: dotnet build src/UltimateWinUI/UltimateWinUI.csproj --configuration Release -p:Platform=${{ matrix.platform }} --runtime ${{ matrix.runtime }}
+        env:
+          ARCH: ${{ matrix.arch }}
+          RUNTIME: ${{ matrix.runtime }}
+          PLATFORM: ${{ matrix.platform }}
+          ALLOWED_ARCH: ${{ matrix.allowed_arch }}
+          INSTALL_MODE: ${{ matrix.install_mode }}
+        run: |
+          $publishDir = Join-Path $env:GITHUB_WORKSPACE "artifacts/publish/$env:RUNTIME"
+          $installerDir = Join-Path $env:GITHUB_WORKSPACE "artifacts/installers"
+          New-Item -ItemType Directory -Force -Path $publishDir, $installerDir | Out-Null
+
+          dotnet publish src/UltimateWinUI/UltimateWinUI.csproj `
+            --configuration Release `
+            --runtime $env:RUNTIME `
+            --self-contained true `
+            -p:Platform=$env:PLATFORM `
+            --output $publishDir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          & $env:ISCC `
+            "/DAppVersion=0.0.0" `
+            "/DPublishDir=$publishDir" `
+            "/DOutName=UltimateWinUI-$env:ARCH-Setup-check" `
+            "/DArchAllowed=$env:ALLOWED_ARCH" `
+            "/DIn64Bit=$env:INSTALL_MODE" `
+            "/O$installerDir" `
+            installer/UltimateWinUI.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $installer = Join-Path $installerDir "UltimateWinUI-$env:ARCH-Setup-check.exe"
+          if (-not (Test-Path $installer)) { throw "Inno Setup reported success but $installer does not exist" }
+          Write-Host "Installer compiled: $installer ($([math]::Round((Get-Item $installer).Length / 1MB, 1)) MB)"
+
+      # Only x64 goes on to the smoke test, since the runner is x64 and
+      # installing the ARM64 build there would prove nothing.
+      - name: Keep the x64 installer for the smoke test
+        if: matrix.arch == 'x64'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: x64-installer-check
+          path: artifacts/installers/UltimateWinUI-x64-Setup-check.exe
+          if-no-files-found: error
+          retention-days: 3
+
+  installer-smoke:
+    name: Installer smoke test (x64)
+    needs: build
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Download the x64 installer
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: x64-installer-check
+          path: artifacts
+
+      # Compiling an installer is not the same as it working. This runs
+      # the real thing on a disposable runner: silent install, the files
+      # and the ProgramData ACL checked by SID, a clean uninstall, then
+      # a second install where a fake pending RunOnce step points into
+      # Staging, because the uninstaller keeping that folder is the
+      # difference between a Safe Mode reboot that comes back and one
+      # that does not. No tweak script runs at any point; the planted
+      # RunOnce target is an inert text file and the entry is removed
+      # again in the cleanup step.
+      - name: Install, verify, uninstall, and check the RunOnce guard
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Join-Path $env:GITHUB_WORKSPACE 'artifacts/UltimateWinUI-x64-Setup-check.exe'
+          $appDir = Join-Path $env:ProgramFiles 'UltimateWinUI'
+          $dataDir = Join-Path $env:ProgramData 'UltimateWinUI'
+          $runOnceKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce'
+
+          function Install-App {
+            $log = Join-Path $env:RUNNER_TEMP 'ultimatewinui-install.log'
+            $p = Start-Process $installer -Wait -PassThru -ArgumentList @(
+              '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/TASKS=', "/LOG=$log")
+            Get-Content $log -Tail 40
+            if ($p.ExitCode -ne 0) { throw "Installer exited with $($p.ExitCode)" }
+          }
+
+          function Uninstall-App {
+            $uninstaller = Join-Path $appDir 'unins000.exe'
+            if (-not (Test-Path $uninstaller)) { throw "No uninstaller at $uninstaller" }
+            $log = Join-Path $env:RUNNER_TEMP 'ultimatewinui-uninstall.log'
+            $p = Start-Process $uninstaller -Wait -PassThru -ArgumentList @(
+              '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$log")
+            Get-Content $log -Tail 40
+            if ($p.ExitCode -ne 0) { throw "Uninstaller exited with $($p.ExitCode)" }
+          }
+
+          function Assert-Restricted($path, $requireProtected) {
+            $acl = Get-Acl -LiteralPath $path
+            Write-Host "$path  owner=$($acl.Owner)  sddl=$($acl.Sddl)"
+            $ownerSid = ([System.Security.Principal.NTAccount]$acl.Owner).Translate(
+              [System.Security.Principal.SecurityIdentifier]).Value
+            if ($ownerSid -notin @('S-1-5-18', 'S-1-5-32-544')) {
+              throw "$path is owned by $ownerSid, not SYSTEM or Administrators"
+            }
+            if ($requireProtected -and -not $acl.AreAccessRulesProtected) {
+              throw "$path still inherits permissions from ProgramData"
+            }
+            $sids = @($acl.Access | ForEach-Object {
+              $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
+            } | Sort-Object -Unique)
+            $extra = @($sids | Where-Object { $_ -notin @('S-1-5-18', 'S-1-5-32-544') })
+            if ($extra.Count -gt 0) { throw "$path grants access beyond SYSTEM and Administrators: $extra" }
+            if ('S-1-5-18' -notin $sids -or 'S-1-5-32-544' -notin $sids) {
+              throw "$path is missing a SYSTEM or Administrators grant: $sids"
+            }
+          }
+
+          Install-App
+          foreach ($file in @('UltimateWinUI.exe', 'Assets/tweaks.json', 'unins000.exe')) {
+            if (-not (Test-Path (Join-Path $appDir $file))) { throw "Installed tree is missing $file" }
+          }
+          # By AppId, since Inno's DisplayName carries the version.
+          $uninstallKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{8F3B0C6A-9A41-4E2E-B5E7-3C2D1A0F9E77}_is1'
+          if (-not (Test-Path $uninstallKey)) { throw 'No uninstall registry entry for UltimateWinUI' }
+          Write-Host "Uninstall entry: $((Get-ItemProperty $uninstallKey).DisplayName)"
+          Assert-Restricted $dataDir $true
+          Assert-Restricted (Join-Path $dataDir 'work') $false
+          Assert-Restricted (Join-Path $dataDir 'Staging') $false
+          Write-Host 'Install verified: files, uninstall entry, and ProgramData ACL.'
+
+          Uninstall-App
+          if (Test-Path $appDir) { throw "Uninstall left $appDir behind" }
+          if (Test-Path $dataDir) { throw "Clean uninstall left $dataDir behind" }
+          Write-Host 'Clean uninstall verified.'
+
+          # Now the guard: a pending Safe Mode style step must survive
+          # uninstall, and everything around it must still go.
+          Install-App
+          $pending = Join-Path $dataDir 'Staging\smoke-pending'
+          $stale = Join-Path $dataDir 'Staging\smoke-stale'
+          New-Item -ItemType Directory -Force -Path $pending, $stale, (Join-Path $dataDir 'work\run-smoke') | Out-Null
+          'inert smoke-test placeholder, never executed' |
+            Set-Content (Join-Path $pending 'pending.ps1') -Encoding Ascii
+          'stale' | Set-Content (Join-Path $stale 'old.txt') -Encoding Ascii
+          New-ItemProperty -Path $runOnceKey -Name '*ultimatewinui-smoke' -PropertyType String -Force `
+            -Value "powershell.exe -nop -ep bypass -f $pending\pending.ps1" | Out-Null
+
+          Uninstall-App
+          if (Test-Path $appDir) { throw "Uninstall left $appDir behind" }
+          if (-not (Test-Path (Join-Path $pending 'pending.ps1'))) {
+            throw 'Uninstaller deleted a staged script a RunOnce entry still points at'
+          }
+          if (Test-Path $stale) { throw 'Uninstaller kept a stale staging folder nothing points at' }
+          if (Test-Path (Join-Path $dataDir 'work')) { throw 'Uninstaller kept the work directory' }
+          Write-Host 'RunOnce guard verified: pending step kept, everything else removed.'
+
+      # Best effort only, and it cannot fail the job. GitHub-hosted
+      # Windows runners run in session 0 with no desktop, so a WinUI app
+      # may not start there at all, and that says nothing about a real
+      # PC. What this can catch is an executable that dies instantly on
+      # a missing runtime or a broken publish. No tweak runs; the app
+      # just loads its catalog, reads the registry for state detection,
+      # and gets killed.
+      - name: Try launching the app (informational)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $installer = Join-Path $env:GITHUB_WORKSPACE 'artifacts/UltimateWinUI-x64-Setup-check.exe'
+          $appDir = Join-Path $env:ProgramFiles 'UltimateWinUI'
+          Start-Process $installer -Wait -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/TASKS=')
+          $p = Start-Process (Join-Path $appDir 'UltimateWinUI.exe') -PassThru -WorkingDirectory $appDir
+          Start-Sleep -Seconds 15
+          if ($p.HasExited) {
+            Write-Host "::warning::The app exited on its own with code $($p.ExitCode). On a session 0 runner with no desktop that is expected enough that this step does not gate anything; it is here so the code is on the record."
+          } else {
+            Write-Host 'The app was still running after 15 seconds, so it loaded its catalog and started. Killing it now.'
+            Stop-Process -Id $p.Id -Force
+          }
+          $logs = Join-Path $env:LOCALAPPDATA 'UltimateWinUI\logs'
+          if (Test-Path $logs) { Get-ChildItem $logs | ForEach-Object { Get-Content $_.FullName -Tail 20 } }
+
+      - name: Clean up the runner
+        if: always()
+        shell: pwsh
+        run: |
+          Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce' `
+            -Name '*ultimatewinui-smoke' -ErrorAction SilentlyContinue
+          $appDir = Join-Path $env:ProgramFiles 'UltimateWinUI'
+          $uninstaller = Join-Path $appDir 'unins000.exe'
+          if (Test-Path $uninstaller) {
+            Start-Process $uninstaller -Wait -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART')
+          }
+          Remove-Item (Join-Path $env:ProgramData 'UltimateWinUI') -Recurse -Force -ErrorAction SilentlyContinue
+          exit 0

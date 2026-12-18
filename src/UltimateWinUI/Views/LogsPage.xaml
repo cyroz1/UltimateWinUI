@@ -9,14 +9,14 @@
             <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
-        <TextBlock Grid.Row="0" Text="Logs" Style="{StaticResource PageTitleStyle}" />
+        <TextBlock Grid.Row="0" Text="Logs" Style="{StaticResource PageTitleStyle}" AutomationProperties.HeadingLevel="Level1" />
         <StackPanel Grid.Row="1" Orientation="Horizontal" Spacing="8" Margin="0,4,0,12">
             <Button Content="Copy all" Click="Copy_Click" />
             <Button Content="Open log folder" Click="OpenFolder_Click" />
             <Button Content="Clear" Click="Clear_Click" />
         </StackPanel>
         <Border Grid.Row="2" Style="{StaticResource TweakCardStyle}" Margin="0" Padding="8">
-            <ListView x:Name="LogList" SelectionMode="None">
+            <ListView x:Name="LogList" SelectionMode="None" AutomationProperties.Name="Script log" AutomationProperties.HelpText="Output from every script the app has run.">
                 <ListView.ItemTemplate>
                     <DataTemplate>
                         <TextBlock Text="{Binding}" FontFamily="Consolas" FontSize="12"

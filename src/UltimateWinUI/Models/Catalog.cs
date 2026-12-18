@@ -94,6 +94,8 @@ public sealed class TweakOption
     /// <summary>apply | check | launch</summary>
     [JsonPropertyName("kind")] public string Kind { get; set; } = "apply";
     [JsonPropertyName("target")] public string? Target { get; set; }
+    /// <summary>Arguments for a launch target, e.g. "main.cpl ,2" for the mouse tab.</summary>
+    [JsonPropertyName("arguments")] public string? Arguments { get; set; }
     [JsonPropertyName("body")] public string Body { get; set; } = "";
     /// <summary>Body variant with native ARM64 payloads, used automatically on ARM64.</summary>
     [JsonPropertyName("arm64Body")] public string? Arm64Body { get; set; }
@@ -101,8 +103,24 @@ public sealed class TweakOption
     [JsonPropertyName("deletes")] public List<SigEntry>? Deletes { get; set; }
     /// <summary>Prompts for values the script asks via Read-Host (fed through stdin).</summary>
     [JsonPropertyName("inputs")] public List<string>? Inputs { get; set; }
-    /// <summary>Extra script output or interaction to review before running.</summary>
+    /// <summary>Interaction to review before running: dialogs, unverified downloads.</summary>
     [JsonPropertyName("confirmation")] public string? ConfirmationMessage { get; set; }
+    /// <summary>high | medium, from the option's own body rather than its category.</summary>
+    [JsonPropertyName("risk")] public string? Risk { get; set; }
+    /// <summary>What this option actually does and what it costs. Always shown.</summary>
+    [JsonPropertyName("riskText")] public string? RiskText { get; set; }
+    /// <summary>
+    /// True only when the registry signature is the whole change. A .reg
+    /// here-string, a service, powercfg, bcdedit, AppX removal or a loop
+    /// over device keys all make it false, and the detector will not claim
+    /// "Detected" from a partial signature.
+    /// </summary>
+    [JsonPropertyName("signatureComplete")] public bool SignatureComplete { get; set; }
+    /// <summary>The ARM64 body explains itself and changes nothing.</summary>
+    [JsonPropertyName("arm64Noop")] public bool Arm64Noop { get; set; }
+
+    [JsonIgnore]
+    public bool HasSignature => (Signature?.Count ?? 0) + (Deletes?.Count ?? 0) > 0;
 }
 
 /// <summary>One registry value an option writes; used for live state detection.</summary>

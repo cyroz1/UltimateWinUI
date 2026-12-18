@@ -21,21 +21,33 @@
             </StackPanel>
         </Grid>
 
+        <!-- Auto, not Left: Left pins the pane open at every width, so a
+             narrow window kept the full 320px pane and squeezed the cards
+             into what was left. Auto gives the Windows Settings behaviour,
+             expanded when there's room, a compact icon rail below the
+             expanded threshold, and a hamburger below the compact one. -->
         <NavigationView x:Name="NavView" Grid.Row="1"
                         IsSettingsVisible="False"
                         IsBackButtonVisible="Collapsed"
-                        PaneDisplayMode="Left"
+                        PaneDisplayMode="Auto"
+                        ExpandedModeThresholdWidth="1008"
+                        CompactModeThresholdWidth="640"
+                        AutomationProperties.Name="Categories"
                         SelectionChanged="NavView_SelectionChanged">
             <NavigationView.AutoSuggestBox>
                 <AutoSuggestBox x:Name="SearchBox" PlaceholderText="Search tweaks"
-                                QueryIcon="Find" QuerySubmitted="SearchBox_QuerySubmitted" />
+                                AutomationProperties.Name="Search tweaks"
+                                AutomationProperties.HelpText="Results update as you type. Clear the box to go back to the page you were on."
+                                QueryIcon="Find"
+                                TextChanged="SearchBox_TextChanged"
+                                QuerySubmitted="SearchBox_QuerySubmitted" />
             </NavigationView.AutoSuggestBox>
             <Grid>
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="*" />
                 </Grid.RowDefinitions>
-                <InfoBar x:Name="StatusBar" Grid.Row="0" IsOpen="False" Margin="24,8,24,0" />
+                <InfoBar x:Name="StatusBar" Grid.Row="0" IsOpen="False" Margin="24,8,24,0" AutomationProperties.Name="Status" />
                 <Frame x:Name="ContentFrame" Grid.Row="1" />
             </Grid>
         </NavigationView>

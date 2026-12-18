@@ -5,7 +5,7 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
     <ScrollViewer>
         <StackPanel Margin="24,8,24,24">
-            <TextBlock Text="Settings" Style="{StaticResource PageTitleStyle}" />
+            <TextBlock Text="Settings" Style="{StaticResource PageTitleStyle}" AutomationProperties.HeadingLevel="Level1" />
 
             <TextBlock Text="Applying tweaks" Style="{StaticResource SectionHeaderStyle}" />
             <Border Style="{StaticResource TweakCardStyle}">
@@ -19,7 +19,7 @@
                         <TextBlock Style="{StaticResource CaptionStyle}"
                                    Text="Optional safety snapshot before apply scripts. Off by default." />
                     </StackPanel>
-                    <ToggleSwitch x:Name="RestorePointToggle" Grid.Column="1" Margin="16,0,0,0" Toggled="RestorePointToggle_Toggled" />
+                    <ToggleSwitch x:Name="RestorePointToggle" AutomationProperties.Name="Create a restore point before applying" AutomationProperties.HelpText="Optional safety snapshot before apply scripts. Off by default." Grid.Column="1" Margin="16,0,0,0" Toggled="RestorePointToggle_Toggled" />
                 </Grid>
             </Border>
             <Border Style="{StaticResource TweakCardStyle}">
@@ -33,7 +33,7 @@
                         <TextBlock Style="{StaticResource CaptionStyle}"
                                    Text="Advanced tweaks can disable Defender, the firewall, UAC, mitigations and similar protections." />
                     </StackPanel>
-                    <ToggleSwitch x:Name="ConfirmAdvancedToggle" Grid.Column="1" Margin="16,0,0,0" Toggled="ConfirmAdvancedToggle_Toggled" />
+                    <ToggleSwitch x:Name="ConfirmAdvancedToggle" AutomationProperties.Name="Confirm before running Advanced tweaks" AutomationProperties.HelpText="Advanced tweaks can disable Defender, the firewall, UAC, mitigations and similar protections." Grid.Column="1" Margin="16,0,0,0" Toggled="ConfirmAdvancedToggle_Toggled" />
                 </Grid>
             </Border>
 
@@ -48,7 +48,7 @@
                         <TextBlock Text="Theme" FontSize="14" TextWrapping="Wrap" />
                         <TextBlock Style="{StaticResource CaptionStyle}" Text="Follows the Windows Settings app look. System matches Windows." />
                     </StackPanel>
-                    <ComboBox x:Name="ThemeCombo" Grid.Column="1" MinWidth="140" Margin="16,0,0,0" VerticalAlignment="Center" SelectionChanged="ThemeCombo_SelectionChanged">
+                    <ComboBox x:Name="ThemeCombo" AutomationProperties.Name="Theme" AutomationProperties.HelpText="System matches Windows." Grid.Column="1" MinWidth="140" Margin="16,0,0,0" VerticalAlignment="Center" SelectionChanged="ThemeCombo_SelectionChanged">
                         <ComboBoxItem Content="System" />
                         <ComboBoxItem Content="Light" />
                         <ComboBoxItem Content="Dark" />
@@ -68,7 +68,8 @@
             <TextBlock Text="About" Style="{StaticResource SectionHeaderStyle}" />
             <Border Style="{StaticResource TweakCardStyle}">
                 <StackPanel Spacing="6">
-                    <TextBlock Text="UltimateWinUI 1.0.4" FontSize="14" FontWeight="SemiBold" />
+                    <!-- Filled from the assembly version in code, so a release never shows a stale number. -->
+                    <TextBlock x:Name="VersionText" Text="UltimateWinUI" FontSize="14" FontWeight="SemiBold" />
                     <TextBlock Style="{StaticResource CaptionStyle}" FontSize="13"
                                Text="A native WinUI 3 front end for the FR33THY Ultimate Windows optimization script library. All tweak logic comes from the original scripts, MIT licensed, (c) FR33THY. This app only wraps them: it detects current states, runs the chosen option hidden, logs the output, and remembers what was applied." />
                     <StackPanel Orientation="Horizontal" Spacing="8">
