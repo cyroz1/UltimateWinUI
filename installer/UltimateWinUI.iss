@@ -87,7 +87,7 @@ Name: "{group}\UltimateWinUI"; Filename: "{app}\UltimateWinUI.exe"; WorkingDir: 
 Name: "{autodesktop}\UltimateWinUI"; Filename: "{app}\UltimateWinUI.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]
-; The ProgramData lockdown runs in [Code] (LockDownDataDir), which
+; The ProgramData lockdown runs in [Code] (PrepareToInstall), which
 ; checks the icacls exit codes and reads the ACL back. A [Run] entry
 ; here could fail at every step and the install would still say it
 ; succeeded.
@@ -119,58 +119,99 @@ Type: files; Name: "{app}\consent.json.tmp-*"
 // reported success, leaving elevated scripts staged in a directory any
 // user could write to.
 
+var
+  LockdownError: String;
+
 function AclSddl(const Path: String): String;
 var
-  FileName: String;
+  ScriptFile: String;
+  OutFile: String;
   ResultCode: Integer;
   Sddl: AnsiString;
 begin
   Result := '';
-  FileName := ExpandConstant('{tmp}\ultimatewinui-acl.txt');
-  DeleteFile(FileName);
-  // SDDL on purpose: account names are localized, SDDL is not.
+  ScriptFile := ExpandConstant('{tmp}\ultimatewinui-acl.ps1');
+  OutFile := ExpandConstant('{tmp}\ultimatewinui-acl.txt');
+  DeleteFile(OutFile);
+  // A script file rather than -Command, because quoting a pipeline
+  // through Exec is where the first version of this died. SDDL on
+  // purpose: account names are localized, SDDL is not. The Sddl
+  // property is a PowerShell addition, so fall back to the .NET call.
+  SaveStringToFile(ScriptFile,
+    'param([string]$Path, [string]$Out)' + #13#10 +
+    'try {' + #13#10 +
+    '  $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop' + #13#10 +
+    '  $sddl = $acl.Sddl' + #13#10 +
+    '  if (-not $sddl) {' + #13#10 +
+    '    $sddl = $acl.GetSecurityDescriptorSddlForm(' +
+    '[System.Security.AccessControl.AccessControlSections]::All)' + #13#10 +
+    '  }' + #13#10 +
+    '  Set-Content -LiteralPath $Out -Value $sddl -Encoding Ascii' + #13#10 +
+    '} catch {' + #13#10 +
+    '  Set-Content -LiteralPath $Out -Value ("ERROR: " + $_.Exception.Message) -Encoding Ascii' + #13#10 +
+    '  exit 1' + #13#10 +
+    '}' + #13#10, False);
   if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-      '-NoProfile -NonInteractive -Command "(Get-Acl -LiteralPath ''' + Path +
-      ''').Sddl | Set-Content -LiteralPath ''' + FileName + ''' -Encoding Ascii"',
-      '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
-    RaiseException('UltimateWinUI could not read back the access control list on ' +
-      Path + ', so it cannot prove the directory is restricted. The install is ' +
-      'being reported as failed rather than leaving that in doubt.');
-  if not LoadStringFromFile(FileName, Sddl) then
-    RaiseException('UltimateWinUI could not read the access control list it ' +
-      'just captured for ' + Path + '.');
-  Result := Trim(String(Sddl));
+      '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + ScriptFile +
+      '" -Path "' + Path + '" -Out "' + OutFile + '"',
+      '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+  begin
+    LockdownError := 'UltimateWinUI could not start Windows PowerShell to read ' +
+      'back the access control list on ' + Path + '.';
+    Exit;
+  end;
+  if LoadStringFromFile(OutFile, Sddl) then
+    Result := Trim(String(Sddl));
+  if (ResultCode <> 0) or (Result = '') or (Pos('ERROR:', Result) = 1) then
+  begin
+    LockdownError := 'UltimateWinUI could not read back the access control list ' +
+      'on ' + Path + ' (exit code ' + IntToStr(ResultCode) + ': ' + Result +
+      '), so it cannot prove the directory is restricted.';
+    Result := '';
+  end;
 end;
 
 procedure CheckRestricted(const Path: String; const RequireProtected: Boolean);
 var
   Sddl: String;
 begin
+  if LockdownError <> '' then
+    Exit;
   Sddl := AclSddl(Path);
+  if Sddl = '' then
+    Exit;
   Log('ACL on ' + Path + ': ' + Sddl);
   // SY is SYSTEM, BA the built-in Administrators, BU Users, WD Everyone
   // and AU Authenticated Users. An owner keeps WRITE_DAC whatever the
   // DACL says, so the owner matters as much as the grants.
   if (Pos('O:BA', Sddl) = 0) and (Pos('O:SY', Sddl) = 0) then
-    RaiseException(Path + ' is not owned by Administrators or SYSTEM after ' +
-      'lockdown (' + Sddl + '). Delete the folder and run the installer again.');
-  if RequireProtected and (Pos('D:P', Sddl) = 0) then
-    RaiseException(Path + ' still inherits permissions from ProgramData after ' +
-      'lockdown (' + Sddl + '). Delete the folder and run the installer again.');
-  if (Pos(';;;SY)', Sddl) = 0) or (Pos(';;;BA)', Sddl) = 0) or
+    LockdownError := Path + ' is not owned by Administrators or SYSTEM after ' +
+      'lockdown (' + Sddl + '). Delete the folder and run the installer again.'
+  else if RequireProtected and (Pos('D:P', Sddl) = 0) then
+    LockdownError := Path + ' still inherits permissions from ProgramData after ' +
+      'lockdown (' + Sddl + '). Delete the folder and run the installer again.'
+  else if (Pos(';;;SY)', Sddl) = 0) or (Pos(';;;BA)', Sddl) = 0) or
      (Pos(';;;BU)', Sddl) > 0) or (Pos(';;;WD)', Sddl) > 0) or
      (Pos(';;;AU)', Sddl) > 0) or (Pos(';;;S-1-5-32-545)', Sddl) > 0) or
      (Pos(';;;S-1-1-0)', Sddl) > 0) then
-    RaiseException(Path + ' is not restricted to SYSTEM and Administrators ' +
-      'after lockdown (' + Sddl + '). Delete the folder and run the installer again.');
+    LockdownError := Path + ' is not restricted to SYSTEM and Administrators ' +
+      'after lockdown (' + Sddl + '). Delete the folder and run the installer again.';
 end;
 
-procedure LockDownDataDir;
+function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Root: String;
   ResultCode: Integer;
 begin
+  // This runs before any file is installed, and returning a message here
+  // is what actually stops the install with a failure exit code. An
+  // exception in CurStepChanged after the files landed did neither: the
+  // smoke test caught setup reporting success with the uninstall entry
+  // rolled back and the app still on disk.
   Root := ExpandConstant('{commonappdata}\UltimateWinUI');
+  LockdownError := '';
+  ForceDirectories(Root + '\work');
+  ForceDirectories(Root + '\Staging');
   // Three steps, because /inheritance:r alone is not enough against a
   // pre-planted tree:
   //   1. takeown /A  - a pre-planted directory would be owned by whoever
@@ -191,25 +232,20 @@ begin
   if not Exec(ExpandConstant('{sys}\icacls.exe'),
       '"' + Root + '" /reset /T /C /Q',
       '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
-    RaiseException('icacls could not reset the permissions on ' + Root +
+    LockdownError := 'icacls could not reset the permissions on ' + Root +
       ' (exit code ' + IntToStr(ResultCode) + '). The app stages elevated ' +
-      'scripts there, so the install is being reported as failed.');
-  if not Exec(ExpandConstant('{sys}\icacls.exe'),
+      'scripts there, so nothing has been installed.'
+  else if not Exec(ExpandConstant('{sys}\icacls.exe'),
       '"' + Root + '" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" ' +
       '/grant:r "*S-1-5-32-544:(OI)(CI)F" /Q',
       '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
-    RaiseException('icacls could not restrict ' + Root + ' to SYSTEM and ' +
+    LockdownError := 'icacls could not restrict ' + Root + ' to SYSTEM and ' +
       'Administrators (exit code ' + IntToStr(ResultCode) + '). The app ' +
-      'stages elevated scripts there, so the install is being reported as failed.');
+      'stages elevated scripts there, so nothing has been installed.';
   CheckRestricted(Root, True);
   CheckRestricted(Root + '\work', False);
   CheckRestricted(Root + '\Staging', False);
-end;
-
-procedure CurStepChanged(CurStep: TSetupStep);
-begin
-  if CurStep = ssPostInstall then
-    LockDownDataDir;
+  Result := LockdownError;
 end;
 
 // Uninstall has one trap in it. Several tweaks (DDU, the Defender and
