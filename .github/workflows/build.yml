@@ -192,7 +192,11 @@ jobs:
               printf 'Missing build digest manifest %s; refusing to publish.\n' "$manifest" >&2
               exit 1
             fi
-            cat "$manifest" >> artifacts/SHA256SUMS.txt
+            # The manifests come from pwsh on Windows, so they carry CRLF,
+            # and bash read keeps the carriage return in the file name.
+            # That is exactly how the first v1.0.5 publish died looking
+            # for an installer whose name ended in a control character.
+            tr -d '\r' < "$manifest" >> artifacts/SHA256SUMS.txt
           done
           while read -r expected_hash file_name; do
             actual_hash=$(sha256sum "artifacts/$file_name" | awk '{print $1}')
