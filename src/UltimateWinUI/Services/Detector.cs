@@ -13,11 +13,18 @@ namespace UltimateWinUI.Services;
 ///   - an option matches only when every signature value can be read and
 ///     equals the live value (a "deleted" entry matches when the value is
 ///     confirmed absent)
+///   - only a complete signature can produce "Detected". Most options
+///     change more than the registry values the generator could read out
+///     of them (a .reg file, a service, removed app packages), and a
+///     partial match on one of those says nothing about the rest.
 ///   - the option with a full match and the most signature entries wins
 ///   - tied full matches are ambiguous and are not reported as detected
 ///
-/// Tweaks without a full match keep whatever the StateStore last applied,
-/// or stay Unknown.
+/// Otherwise the tweak keeps whatever the StateStore last applied, with
+/// one exception: when the saved option has a complete signature and the
+/// live registry doesn't match it, the saved record is known to be wrong
+/// (someone changed it back, or Windows did), so the state is Unknown
+/// rather than a stale claim.
 /// </summary>
 public static class Detector
 {
@@ -37,26 +44,9 @@ public static class Detector
 
         foreach (var option in tweak.ChoiceOptions)
         {
-            var entries = 0;
-            var matched = 0;
-
-            if (option.Signature != null)
-                foreach (var sig in option.Signature)
-                {
-                    entries++;
-                    if (sig != null && ValueMatches(sig, readCache)) matched++;
-                }
-            if (option.Deletes != null)
-                foreach (var del in option.Deletes)
-                {
-                    entries++;
-                    if (del != null && ReadValue(del.Key, del.Name, readCache).State == RegistryReadState.Missing)
-                        matched++;
-                }
-
-            if (entries == 0 || matched != entries)
+            if (!option.SignatureComplete || !OptionMatches(option, readCache))
                 continue;
-
+            var entries = (option.Signature?.Count ?? 0) + (option.Deletes?.Count ?? 0);
             if (entries > bestScore)
             {
                 best = option;
@@ -77,10 +67,15 @@ public static class Detector
         }
 
         var record = store.Get(tweak.Id);
-        if (record != null && tweak.ChoiceOptions.Exists(o =>
-                string.Equals(o.Label, record.OptionLabel, StringComparison.Ordinal)))
+        var saved = record == null
+            ? null
+            : tweak.ChoiceOptions.Find(o =>
+                string.Equals(o.Label, record.OptionLabel, StringComparison.Ordinal));
+        // A complete signature that doesn't match is evidence, and it
+        // outranks the app's own memory of what it once applied.
+        if (saved != null && !(saved.SignatureComplete && !OptionMatches(saved, readCache)))
         {
-            tweak.CurrentOptionLabel = record.OptionLabel;
+            tweak.CurrentOptionLabel = saved.Label;
             tweak.CurrentSource = StateSource.Applied;
         }
         else
@@ -88,6 +83,34 @@ public static class Detector
             tweak.CurrentOptionLabel = null;
             tweak.CurrentSource = StateSource.Unknown;
         }
+    }
+
+    /// <summary>
+    /// Every signature value readable and equal to the live registry.
+    /// False when the option has no signature at all: there's nothing to
+    /// verify against, which isn't the same as verified.
+    /// </summary>
+    public static bool OptionMatches(TweakOption option) => OptionMatches(option, null);
+
+    private static bool OptionMatches(
+        TweakOption option, Dictionary<string, RegistryReadResult>? readCache)
+    {
+        var entries = 0;
+        if (option.Signature != null)
+            foreach (var sig in option.Signature)
+            {
+                entries++;
+                if (sig == null || !ValueMatches(sig, readCache)) return false;
+            }
+        if (option.Deletes != null)
+            foreach (var del in option.Deletes)
+            {
+                entries++;
+                if (del == null ||
+                    ReadValue(del.Key, del.Name, readCache).State != RegistryReadState.Missing)
+                    return false;
+            }
+        return entries > 0;
     }
 
     public static void DetectAll(CatalogDoc catalog, StateStore store)

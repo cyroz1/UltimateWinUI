@@ -1,4 +1,7 @@
 using System;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -21,8 +24,20 @@ public partial class App : Application
         InitializeComponent();
     }
 
+    // Held for the process lifetime. Two elevated instances would each
+    // think they own the work directory sweep, the state store and the
+    // one-script-at-a-time gate, and none of those survive being shared.
+    private static Mutex? _instanceMutex;
+
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
+        _instanceMutex = new Mutex(true, @"Global\UltimateWinUI-single-instance", out var firstInstance);
+        if (!firstInstance)
+        {
+            Exit();
+            return;
+        }
+
         Settings = AppSettings.Load();
         Catalog = CatalogService.Load();
         Store = new StateStore();
@@ -35,6 +50,13 @@ public partial class App : Application
         Window.Activate();
         Window.ApplyTheme(Settings.Theme);
         Window.NavigateStartupPage();
+
+        var wrongUser = WrongUserWarning();
+        if (wrongUser != null)
+        {
+            Log.Write(wrongUser);
+            Window.ShowInfo("Per-user tweaks will go to the wrong account", wrongUser, InfoBarSeverity.Warning);
+        }
 
         // Detect current states off the UI thread, then refresh whatever is shown.
         _ = Task.Run(() =>
@@ -53,54 +75,109 @@ public partial class App : Application
     }
 
     /// <summary>
-    /// Shared apply pipeline used by every tweak control: optional Advanced
-    /// confirmation, optional restore point, hidden run, state save, re-detect.
+    /// The app runs elevated, and elevation doesn't always mean the person
+    /// sitting at the PC: "Run as different user", or a UAC prompt answered
+    /// with a separate admin account, gives the process that account's
+    /// token. Every HKCU tweak then lands in the admin's hive and the
+    /// signed-in user sees nothing change, with no error anywhere to
+    /// explain it. Comparing the token against the console session user
+    /// catches that at startup.
+    /// </summary>
+    private static string? WrongUserWarning()
+    {
+        try
+        {
+            using var identity = WindowsIdentity.GetCurrent();
+            var tokenSid = identity.User;
+            if (tokenSid == null) return null;
+            var session = WTSGetActiveConsoleSessionId();
+            if (session == 0xFFFFFFFF) return null;
+            var user = QuerySessionString(session, 5);   // WTSUserName
+            var domain = QuerySessionString(session, 7); // WTSDomainName
+            if (string.IsNullOrWhiteSpace(user)) return null;
+            var account = string.IsNullOrWhiteSpace(domain)
+                ? new NTAccount(user)
+                : new NTAccount(domain, user);
+            if (account.Translate(typeof(SecurityIdentifier)) is not SecurityIdentifier consoleSid ||
+                consoleSid.Equals(tokenSid))
+                return null;
+            return $"UltimateWinUI is running as {identity.Name}, but {account.Value} is signed in " +
+                   "at this PC. Tweaks that write HKCU (mouse, theme, Explorer, browser settings " +
+                   $"and plenty more) will change {identity.Name}'s profile, not {account.Value}'s, " +
+                   "and they'll look like they did nothing. Sign in as an administrator, or " +
+                   "elevate with the signed-in account, to fix it.";
+        }
+        catch
+        {
+            // A session query that fails (a service session, a locked-down
+            // terminal services policy) must not keep the app from starting.
+            return null;
+        }
+    }
+
+    private static string? QuerySessionString(uint sessionId, int infoClass)
+    {
+        if (!WTSQuerySessionInformation(IntPtr.Zero, sessionId, infoClass, out var buffer, out _))
+            return null;
+        try { return Marshal.PtrToStringUni(buffer); }
+        finally { WTSFreeMemory(buffer); }
+    }
+
+    [DllImport("kernel32.dll")]
+    private static extern uint WTSGetActiveConsoleSessionId();
+
+    [DllImport("wtsapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool WTSQuerySessionInformation(
+        IntPtr server, uint sessionId, int infoClass, out IntPtr buffer, out int bytesReturned);
+
+    [DllImport("wtsapi32.dll")]
+    private static extern void WTSFreeMemory(IntPtr memory);
+
+    /// <summary>
+    /// Shared apply pipeline used by every tweak control: the option's own
+    /// risk text, an optional restore point that has to actually exist, a
+    /// hidden run, and a verdict based on what the script reported rather
+    /// than on its exit code alone.
     /// </summary>
     public static async Task<bool> ApplyOptionAsync(Tweak tweak, TweakOption option, System.Collections.Generic.IReadOnlyList<string>? inputs = null)
     {
-        var highRiskConfirmation = tweak.Risk == "high" && Settings.ConfirmAdvanced && option.Kind == "apply";
-        var scriptConfirmation = !string.IsNullOrWhiteSpace(option.ConfirmationMessage);
-        // Defense in depth: an Advanced apply with no catalog confirmation
-        // still gets a review dialog even when the settings gate is off,
-        // so no combination of settings and catalog data can reduce an
-        // Advanced change to zero prompts.
-        var advancedWithoutConfirmation = tweak.Risk == "high" && option.Kind == "apply" && !scriptConfirmation;
-        if (highRiskConfirmation || scriptConfirmation || advancedWithoutConfirmation)
+        // The ARM64 body of a no-op explains why there's no equivalent, and
+        // a few of them open the right Windows page instead. Running it is
+        // useful; prompting about risk, taking a restore point or recording
+        // state for it isn't.
+        var noop = Runner.IsArm64 && option.Arm64Noop;
+        var isAdvanced = tweak.Script.StartsWith("8 Advanced/", StringComparison.Ordinal);
+        var riskText = noop ? null : option.RiskText;
+        var notes = noop ? null : option.ConfirmationMessage;
+        // Risk text is never gated on a setting. The generic Advanced review
+        // is the one prompt "Confirm before running Advanced tweaks" controls,
+        // and it only appears when the option has nothing specific to say.
+        var genericAdvanced = !noop && isAdvanced && option.Kind == "apply" &&
+                              string.IsNullOrWhiteSpace(riskText) && Settings.ConfirmAdvanced;
+
+        if (!string.IsNullOrWhiteSpace(riskText) || !string.IsNullOrWhiteSpace(notes) || genericAdvanced)
         {
             var content = new StackPanel { Spacing = 8 };
-            if (highRiskConfirmation || advancedWithoutConfirmation)
-            {
-                content.Children.Add(new TextBlock
-                {
-                    Text = $"\"{tweak.Name}\" is in the Advanced category. These tweaks can disable security features or change low level system behavior.",
-                    TextWrapping = TextWrapping.Wrap,
-                });
-            }
             content.Children.Add(new TextBlock
             {
                 Text = $"Run \"{option.Label}\" for {tweak.Name}?",
                 FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
                 TextWrapping = TextWrapping.Wrap,
             });
-            if (scriptConfirmation)
-            {
-                content.Children.Add(new ScrollViewer
-                {
-                    MaxHeight = 420,
-                    Content = new TextBlock
-                    {
-                        Text = option.ConfirmationMessage,
-                        TextWrapping = TextWrapping.Wrap,
-                        IsTextSelectionEnabled = true,
-                    },
-                });
-            }
+            if (genericAdvanced)
+                content.Children.Add(Wrapped(
+                    $"\"{tweak.Name}\" is in the Advanced category. These tweaks can disable " +
+                    "security features or change low level system behavior. Review the script first if you're unsure."));
+            if (!string.IsNullOrWhiteSpace(riskText))
+                content.Children.Add(Wrapped(riskText!));
+            if (!string.IsNullOrWhiteSpace(notes))
+                content.Children.Add(Wrapped(notes!));
 
             var dialog = new ContentDialog
             {
-                Title = highRiskConfirmation || advancedWithoutConfirmation ? "Review before running" : "Script instructions",
-                Content = content,
-                PrimaryButtonText = "Run",
+                Title = option.Risk == "high" ? "This one has real consequences" : "Review before running",
+                Content = new ScrollViewer { MaxHeight = 460, Content = content },
+                PrimaryButtonText = "Run it",
                 CloseButtonText = "Cancel",
                 DefaultButton = ContentDialogButton.Close,
                 XamlRoot = Window.Content.XamlRoot,
@@ -113,29 +190,96 @@ public partial class App : Application
         Window.RefreshCurrentPage();
         try
         {
-            if (Settings.CreateRestorePointBeforeApply && option.Kind == "apply")
-                await Runner.CreateRestorePointAsync();
-
-            var exit = await Runner.RunOptionAsync(tweak, option, inputs);
-            if (option.Kind == "apply")
+            if (!noop && Settings.CreateRestorePointBeforeApply && option.Kind == "apply" &&
+                !await Runner.CreateRestorePointAsync())
             {
-                // Keep registry access and the state-file write off the UI thread.
-                await Task.Run(() =>
+                var proceed = new ContentDialog
                 {
-                    if (exit == 0)
-                        Store.Set(tweak.Id, option.Label);
-
-                    // A failed script must not replace the last known applied option.
-                    // Re-detect in case it made a partial change that matches a signature.
-                    Detector.Detect(tweak, Store);
-                });
+                    Title = "The restore point didn't get created",
+                    Content = Wrapped(
+                        "You asked for a restore point before applying, and Windows didn't make " +
+                        "one. System Protection being off for the system drive is the usual " +
+                        "reason, and the Logs page has the actual error. Running the tweak now " +
+                        "means running it without that safety net."),
+                    PrimaryButtonText = "Run without it",
+                    CloseButtonText = "Cancel",
+                    DefaultButton = ContentDialogButton.Close,
+                    XamlRoot = Window.Content.XamlRoot,
+                };
+                if (await proceed.ShowAsync() != ContentDialogResult.Primary)
+                    return false;
             }
-            Window.ShowInfo(
-                exit == 0 ? $"{tweak.Name}: {option.Label}" : $"{tweak.Name} finished with exit code {exit}",
-                exit == 0 ? "Done. Some tweaks only take full effect after a restart."
-                          : "Done, but the script reported errors. Open Logs for details.",
-                exit == 0 ? InfoBarSeverity.Success : InfoBarSeverity.Warning);
-            return exit == 0;
+
+            var result = await Runner.RunOptionAsync(tweak, option, inputs);
+            if (result.Launched)
+            {
+                Window.ShowInfo($"{tweak.Name}: {option.Label}", "Opened. Nothing was changed.",
+                    InfoBarSeverity.Informational);
+                return true;
+            }
+            if (noop)
+            {
+                Window.ShowInfo($"{tweak.Name} isn't available on ARM64",
+                    "The script explained why in the Logs page and changed nothing, so the app " +
+                    "didn't record any state for it.", InfoBarSeverity.Informational);
+                return true;
+            }
+            if (option.Kind != "apply")
+            {
+                var clean = result.Clean;
+                Window.ShowInfo($"{tweak.Name}: {option.Label}",
+                    clean ? "Finished. The output is in the Logs page."
+                          : $"Finished with {ErrorPhrase(result)}. The output is in the Logs page.",
+                    clean ? InfoBarSeverity.Success : InfoBarSeverity.Warning);
+                return clean;
+            }
+
+            var verified = false;
+            await Task.Run(() =>
+            {
+                verified = option.HasSignature && Detector.OptionMatches(option);
+                // State is only saved on evidence: the registry now matches
+                // what the option writes, or there's no signature to check
+                // and the script reported no errors at all. A script that
+                // errored its way through half its work used to get recorded
+                // as applied because PowerShell still exited 0.
+                if (verified || (!option.HasSignature && result.Clean))
+                    Store.Set(tweak.Id, option.Label);
+                Detector.Detect(tweak, Store);
+            });
+
+            if (result.Clean && verified)
+                Window.ShowInfo($"{tweak.Name}: {option.Label}",
+                    "Done, and the registry matches what this option should have written. " +
+                    "Some tweaks only take full effect after a restart.", InfoBarSeverity.Success);
+            else if (result.Clean && !option.HasSignature)
+                Window.ShowInfo($"{tweak.Name}: {option.Label}",
+                    "Done with no errors. This one has no registry signature to check, so the " +
+                    "app is taking the script's word for it.", InfoBarSeverity.Success);
+            else if (result.Clean)
+                Window.ShowInfo($"{tweak.Name} didn't take",
+                    "The script reported no errors, but the registry doesn't match what this " +
+                    "option should have written. Something else may be overriding it, or the " +
+                    "change needs a restart first. The Logs page has the details.",
+                    InfoBarSeverity.Warning);
+            else if (verified)
+                Window.ShowInfo($"{tweak.Name} finished with {ErrorPhrase(result)}",
+                    "The registry does match what this option should have written, so the main " +
+                    "change landed. Upstream scripts often error on things that don't exist on " +
+                    "this PC, but the Logs page is worth a look before you trust the rest.",
+                    InfoBarSeverity.Warning);
+            else
+                Window.ShowInfo($"{tweak.Name} finished with {ErrorPhrase(result)}, state not verified",
+                    "The app couldn't confirm the change, so it hasn't recorded it as applied. " +
+                    "Open the Logs page to see what the script actually said.",
+                    InfoBarSeverity.Warning);
+            return result.Clean || verified;
+        }
+        catch (Exception ex)
+        {
+            Log.Write($"{tweak.Name} could not run: {ex}");
+            Window.ShowInfo($"{tweak.Name} couldn't run", ex.Message, InfoBarSeverity.Error);
+            return false;
         }
         finally
         {
@@ -143,4 +287,18 @@ public partial class App : Application
             Window.RefreshCurrentPage();
         }
     }
+
+    private static string ErrorPhrase(RunResult result) => result.ErrorCount switch
+    {
+        < 0 => "no error report (it may have restarted the PC)",
+        1 => "1 error",
+        _ => $"{result.ErrorCount} errors",
+    };
+
+    private static TextBlock Wrapped(string text) => new()
+    {
+        Text = text,
+        TextWrapping = TextWrapping.Wrap,
+        IsTextSelectionEnabled = true,
+    };
 }

@@ -8,14 +8,30 @@ Assets/tweaks.json, which the WinUI app renders data-driven:
   - folder            -> category
   - file name         -> tweak name (leading "N " number stripped, kept as sort order)
   - Write-Host menu   -> options ("1. Power Plan: On (Recommended)" ...)
-  - switch-case body  -> the exact script text the app runs for that option
-  - "Check" option    -> a check action (output goes to the app log view)
+  - switch-case body  -> the script text the app runs for that option,
+                         with the script's own preamble (internet guard,
+                         helper functions, setup the cases depend on) in
+                         front of it and any post-switch code behind it
+  - "Check" option    -> a check action, unless the body turns out to
+                         change things, in which case it is an apply
   - no menu at all    -> a single action (button / link style)
 
 For state detection the generator extracts the registry writes each option
-performs (reg add / Set-ItemProperty / New-ItemProperty) as a "signature".
-At runtime the app reads those values back from the live registry and matches
-them against each option's signature to work out which state the tweak is in.
+performs in its own code (reg add / Set-ItemProperty / New-ItemProperty)
+as a "signature", and says whether that signature is complete. It usually
+is not: .reg here-strings, services, powercfg, bcdedit, AppX removal and
+loops over device keys all change state no registry read-back can confirm,
+so the app only claims "Detected" for the options where the signature
+really is the whole change.
+
+Danger never blocks a script. A body that restarts the PC, boots to Safe
+Mode, wipes startup entries, installs a kernel driver or turns off a
+security feature gets classified honestly (it is not a "check", it is not
+a launch), and the generator prints a warning when no risk entry in
+tools/hardening.py covers it, but the script still ships as upstream
+wrote it. Only structural breakage fails the build: a body that calls a
+function nobody defined, stages files in C:\\Windows\\Temp, or would
+write a literal $UltimateStaging into a RunOnce script.
 
 Usage:
     python3 catalog_gen.py <ultimate-repo-dir> <scripts-out-dir> <json-out>
@@ -29,13 +45,16 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
+import pslex
 from descriptions import DESCRIPTIONS
 from arch import ARM64_BODIES, ARM64_BODY_SWAPS
 from hardening import (
-    ADVANCED_CONFIRMATION,
-    CONFIRMATION_OVERRIDES,
     GENERATOR_VERSION,
+    NAME_OVERRIDES,
     apply_hardening,
+    danger_hits,
+    risk_for,
+    validate_body,
 )
 
 
@@ -79,22 +98,18 @@ SET_ITEMPROP = re.compile(
     r'(?:Set|New)-ItemProperty\s+(?:-Path\s+)?\\?"?([^"\s]+)\\?"?\s+-Name\s+\\?"([^"\\]+)\\?"\s+-Value\s+\$?\(?([0-9]+)',
     re.IGNORECASE)
 START_PROCESS = re.compile(r'Start-Process\s+(?:-FilePath\s+)?\\?"([^"\\]+)\\?"', re.IGNORECASE)
-WRITE_CONSOLE_LINE = re.compile(
-    r'^\s*(?:Write-(?:Host|Output|Information|Warning|Error)|echo)\s+'
-    r'(?:"((?:`.|[^"])*)"|\'((?:`.|[^\'])*)\'|[^\r\n]+)',
-    re.IGNORECASE | re.MULTILINE)
-CONSOLE_COMMAND = re.compile(
-    r'^\s*(?:Write-(?:Host|Output|Information|Warning|Error)|echo)\b',
-    re.IGNORECASE | re.MULTILINE)
 
 
 def strip_scaffolding(text: str) -> str:
     """Remove the run-as-admin relaunch block and console cosmetics."""
-    text = ADMIN_BLOCK.sub("", text)
-    text = re.sub(r"\$Host\.UI\.RawUI\.[^\n]*\n", "", text)
-    text = re.sub(r"\$Host\.PrivateData\.[^\n]*\n", "", text)
-    text = re.sub(r"^\s*Clear-Host\s*$", "", text, flags=re.MULTILINE)
-    return text
+    # Real code only: here-string payloads are other scripts, and their
+    # own run-as-admin block is theirs to keep.
+    def strip(code):
+        code = ADMIN_BLOCK.sub("", code)
+        code = re.sub(r"\$Host\.UI\.RawUI\.[^\n]*\n", "", code)
+        code = re.sub(r"\$Host\.PrivateData\.[^\n]*\n", "", code)
+        return re.sub(r"^\s*Clear-Host\s*$", "", code, flags=re.MULTILINE)
+    return pslex.transform_code(text, strip)
 
 
 def clean_label(label: str) -> str:
@@ -116,16 +131,10 @@ def find_switch_cases(text: str):
         if not cm:
             break
         num = int(cm.group(1))
-        depth = 1
-        j = cm.end()
-        start = j
-        while j < n and depth:
-            if text[j] == "{":
-                depth += 1
-            elif text[j] == "}":
-                depth -= 1
-            j += 1
-        cases[num] = text[start:j - 1]
+        # Brace matching over masked text: a .reg here-string full of
+        # {GUID} keys used to count toward the case depth.
+        j = pslex.match_brace(text, cm.end() - 1)
+        cases[num] = text[cm.end():j - 1]
         i = j
         # skip whitespace; stop when the switch block closes
         while i < n and text[i] in " \t\r\n":
@@ -162,24 +171,121 @@ def extract_menu(text: str):
     return items
 
 
-def clean_body(body: str) -> str:
-    body = re.sub(r"^\s*Clear-Host\s*$", "", body, flags=re.MULTILINE)
-    body = re.sub(r"^\s*Pause\s*$", "", body, flags=re.MULTILINE)
-    body = re.sub(r"^\s*exit\s*$", "", body, flags=re.MULTILINE)
-    return body.strip("\n").rstrip() + "\n"
+def split_script(text: str):
+    """(preamble, postamble) around a script's menu loop.
+
+    The cases were never self-contained. Gamebar and Control Panel call
+    Run-Trusted, which the preamble defines; the driver scripts install
+    7-Zip or the NVIDIA control panel there; ReBar downloads the profile
+    inspector its cases import with; Services makes its restore point
+    there; and most of them check for an internet connection before
+    offering the menu. Extracting cases alone shipped options that died
+    on an undefined function or a missing tool. The two driver-install
+    scripts also keep working after the loop (color management, MSI
+    mode), and that code was simply dropped.
+
+    What stays out is the menu itself: the show-menu function, its calls,
+    and the top-level Write-Host lines that printed the choices.
+    """
+    m = re.search(r"(?m)^[ \t]*(?::\w+[ \t]+)?while\s*\(\$true\)\s*\{",
+                  pslex.mask(text), re.IGNORECASE)
+    if not m:
+        return "", ""
+    pre = text[:m.start()]
+    post = text[pslex.match_brace(text, text.index("{", m.start())):]
+    defs = pslex.function_definitions(pre)
+    if "show-menu" in defs:
+        _, a, b = defs["show-menu"]
+        pre = pre[:a] + pre[b:]
+    depths = pslex.brace_depths(pre)
+    masked = pslex.mask(pre, strings=False)
+    keep = []
+    for line, mline, depth in zip(pre.splitlines(keepends=True),
+                                  masked.splitlines(keepends=True), depths):
+        stripped = mline.strip()
+        if depth == 0 and (stripped.lower().startswith("write-host")
+                           or stripped.lower() == "show-menu"):
+            continue
+        keep.append(line)
+    return "".join(keep), post
+
+
+def clean_body(body: str, drop_top_exit: bool = False) -> str:
+    """Remove console cosmetics from real code, and only real code.
+
+    Here-string payloads keep every line: they're files other programs
+    run, and the old blanket regexes were editing RunOnce scripts by
+    accident. `exit` needs the same care. At the top level it's the end
+    of a menu case, so it becomes `return` and the app's error-count
+    epilogue still runs. Inside a conditional it's a guard (every one
+    upstream is the internet check), and deleting it left the guard
+    printing "Internet Connection Required" and then carrying on into
+    the downloads anyway, so it becomes a throw the runner reports.
+    """
+    depths = pslex.brace_depths(body)
+    masked = pslex.mask(body)
+    out = []
+    for line, mline, depth in zip(body.splitlines(keepends=True),
+                                  masked.splitlines(keepends=True), depths):
+        stripped = mline.strip()
+        if re.fullmatch(r"Clear-Host|Pause|show-menu|break\s+MainLoop",
+                        stripped, re.IGNORECASE):
+            continue
+        exit_m = re.fullmatch(r"exit(?:\s+(\d+))?", stripped, re.IGNORECASE)
+        if exit_m:
+            indent = line[:len(line) - len(line.lstrip())]
+            if depth > 0 and exit_m.group(1) is None:
+                out.append(indent + 'throw "The script stopped itself at a '
+                           'precondition check. The log line above says why."\n')
+            elif exit_m.group(1) not in (None, "0"):
+                out.append(indent + f'throw "The script exited with code {exit_m.group(1)}."\n')
+            elif not drop_top_exit:
+                out.append(indent + "return\n")
+            continue
+        out.append(line)
+    return "".join(out).strip("\n").rstrip() + "\n"
 
 
 def normalize(body: str) -> str:
-    """FR33THY escapes quotes with backticks and doubles backslashes in cmd strings."""
     body = body.replace('`"', '"').replace("`n", " ").replace("`t", " ")
     return body.replace("\\\\", "\\").replace('\\"', '"')
 
 
-def signature(body: str):
-    body = normalize(body)
+_UNMODELED = re.compile(
+    r"\bregedit(?:\.exe)?\b"
+    r"|\bsc(?:\.exe)?\s+(?:config|create|delete|stop|start)\b"
+    r"|\bpowercfg\b|\bbcdedit\b"
+    r"|\w*AppxPackage\b|WindowsCapability|WindowsOptionalFeature"
+    r"|\b\w*MMAgent\b|NetAdapter|BitLocker"
+    r"|\b(?:Set|New)-Service\b|\bschtasks\b|ScheduledTask"
+    r"|\bRun-Trusted\s+\"|\bInvoke-Expression\b"
+    r"|\bInvoke-VerifiedDownload\b|\bIWR\b|\bInvoke-WebRequest\b"
+    r"|\b(?:Copy|Move|Remove|New)-Item\b|\bSet-Content\b|\bExpand-Archive\b"
+    r"|\bCheckpoint-Computer\b|\bEnable-ComputerRestore\b"
+    r"|\bInstallHinfSection\b|\bmsiexec\b|\btakeown\b"
+    r"|\bProcessorAffinity\b|\bPriorityClass\b"
+    r"|\bshutdown(?:\.exe)?\b|Setup\.exe\b|\bAdd-Type\b|\.Save\("
+    r"|\bStart-Process\b[^\r\n]*\.exe",
+    re.IGNORECASE)
+
+SIG_CAP = 64
+DELETE_CAP = 32
+
+
+def signature(body: str, whole: str = None):
+    """(signature, deletes, complete) from the option's own code.
+
+    Here-string contents don't count. A .reg payload or a RunOnce script
+    full of `reg add` lines isn't something this script writes, and
+    reading a signature out of it let the app claim it had detected a
+    state it had never actually checked.
+    """
+    code = pslex.mask(body, strings=False)
+    whole_code = pslex.mask(whole if whole is not None else body, strings=False)
+    normalized = normalize(code)
     sig = []
     seen = set()
-    found = REG_ADD.findall(body) or REG_ADD_LOOSE.findall(body)
+    found = REG_ADD.findall(normalized) or REG_ADD_LOOSE.findall(normalized)
     for key, name, reg_type, val in found:
         if key.startswith("$") or name.startswith("$"):
             continue
@@ -208,92 +314,128 @@ def signature(body: str):
                         "kind": "qword" if kind == "REG_QWORD" else "dword"})
         else:
             sig.append({"key": key, "name": name, "value": val, "kind": "string"})
-    for path, name, val in SET_ITEMPROP.findall(body):
+    for path, name, val in SET_ITEMPROP.findall(normalized):
         key = path.replace("HKLM:", "HKEY_LOCAL_MACHINE").replace("HKCU:", "HKEY_CURRENT_USER")
         ident = (key.lower(), name.lower())
         if ident in seen:
             continue
         seen.add(ident)
         sig.append({"key": key, "name": name, "value": int(val), "kind": "dword"})
-    deletes = [{"key": k, "name": n, "kind": "deleted"} for k, n in REG_DELETE.findall(body)]
-    return sig[:12], deletes[:6]
+    deletes = [{"key": k, "name": n, "kind": "deleted"} for k, n in REG_DELETE.findall(normalized)]
+
+    complete = bool(sig or deletes)
+    if len(sig) > SIG_CAP or len(deletes) > DELETE_CAP:
+        complete = False
+    if _UNMODELED.search(whole_code):
+        complete = False
+    for line in normalized.splitlines():
+        if re.search(r"\breg\s+add\b", line, re.I) and not (
+                REG_ADD.search(line) or REG_ADD_LOOSE.search(line)):
+            complete = False
+        if re.search(r"\breg\s+add\b[^\r\n]*\$", line, re.I):
+            complete = False
+        if re.search(r"\breg\s+delete\b", line, re.I) and not REG_DELETE.search(line):
+            complete = False
+        if re.search(r"\b(?:Set|New)-ItemProperty\b", line, re.I) and \
+                "IsReadOnly" not in line and not SET_ITEMPROP.search(line):
+            complete = False
+    if re.search(r"\bforeach\b|\bForEach-Object\b", code, re.I) and \
+            re.search(r"\breg\s+(?:add|delete)\b|ItemProperty", code, re.I):
+        complete = False
+    return sig[:SIG_CAP], deletes[:DELETE_CAP], complete
 
 
 READHOST_PROMPT = re.compile(r'Read-Host\s+(?:-Prompt\s+)?"([^"]*)"', re.IGNORECASE)
 
 
 def extract_inputs(body: str):
-    """Real user inputs a script asks for (excludes the bare menu Read-Host)."""
-    prompts = []
-    for p in READHOST_PROMPT.findall(body):
-        p = p.strip()
-        if p:
-            prompts.append(p)
-    return prompts
+    code = pslex.mask(body, strings=False)
+    return [p.strip() for p in READHOST_PROMPT.findall(code) if p.strip()]
 
 
-def confirmation_message(body: str) -> str | None:
-    """Summarize console text and interactions the app cannot render itself."""
-    messages = []
-    has_unrendered_output = False
-    for match in WRITE_CONSOLE_LINE.finditer(body):
-        message = (match.group(1) if match.group(1) is not None else match.group(2))
-        if message is None:
-            has_unrendered_output = True
-            continue
-        message = (message.replace('`"', '"').replace('``', '`')
-                   .replace('`n', '\n').replace('`t', ' ')).strip()
-        # Variable interpolation would be misleading when shown before execution.
-        if message and '$' not in message:
-            if message not in messages:
-                messages.append(message)
-        elif message:
-            has_unrendered_output = True
+_RESTART = re.compile(
+    r"\bshutdown(?:\.exe)?\b[^\r\n]*\s[-/](?:fw|r|s)(?=[\s\"']|$)"
+    r"|\b(?:Restart|Stop)-Computer\b", re.IGNORECASE)
 
+
+def interaction_notes(body: str, inputs, has_risk: bool, unverified):
+    """What will happen on screen, minus the console chatter.
+
+    The old version pasted every Write-Host line into a dialog, which
+    meant nearly every option prompted and the prompts stopped meaning
+    anything. Console output goes to the log while the script runs.
+    """
     notes = []
-    if CONSOLE_COMMAND.search(body):
-        if messages:
-            text = '\n'.join(messages)
-            if len(text) > 2400:
-                text = text[:2397].rstrip() + '...'
-            notes.append('Console messages that may appear:\n' + text)
-            if has_unrendered_output:
-                notes.append('Some console output depends on live values and appears only while the script runs.')
-        else:
-            notes.append('This option prints additional console messages while it runs.')
+    if not has_risk:
+        if _RESTART.search(body):
+            notes.append("This restarts or shuts down the PC by itself. Save your work first.")
+        if re.search(r"bcdedit[^\r\n]*safeboot\s+minimal", body, re.I):
+            notes.append("This switches Windows to Safe Mode for the next boot.")
+        if re.search(r"CurrentVersion\\RunOnce`?\"\s+/v", body, re.I):
+            notes.append("This registers a script to run automatically on the next boot.")
+    code = pslex.mask(body, strings=False)
+    if re.search(r"\b(?:ShowDialog|OpenFileDialog|PromptForChoice|ReadKey)\b", code, re.I):
+        notes.append("A file picker or dialog opens while this runs, and the script "
+                     "waits for you. It may open behind other windows.")
+    if len(re.findall(r"\bRead-Host\b", code, re.I)) > len(inputs):
+        notes.append("The script asks for console input beyond what the app collects, "
+                     "so that part may not get an answer.")
+    if re.search(r"RadeonSoftware\.exe", body, re.I):
+        notes.append("AMD Software opens briefly while the settings are applied.")
+    for url in dict.fromkeys(unverified):
+        notes.append(f"One download isn't verified before it's used: {url}. There's "
+                     "no pinned hash or signature to check it against here, so the "
+                     "app uses whatever that URL serves. Everything else this option "
+                     "downloads is hash-pinned or signature-checked before it's used.")
+    return "\n\n".join(notes) if notes else None
 
-    if re.search(r'^\s*Pause\s*$', body, re.IGNORECASE | re.MULTILINE):
-        notes.append('The original script pauses for console input; this Run/Cancel prompt replaces that pause.')
-    if re.search(r'\b(?:ShowDialog|PromptForChoice|ReadKey)\b', body, re.IGNORECASE):
-        notes.append('The script opens another prompt or dialog while it runs.')
-    if len(re.findall(r'\bRead-Host\b', body, re.IGNORECASE)) > len(extract_inputs(body)):
-        notes.append('The script requests console input beyond values collected in the app.')
-    if re.search(r'\bshutdown(?:\.exe)?\b[^\r\n]*(?:/r|/fw)|\bRestart-Computer\b', body, re.IGNORECASE):
-        notes.append('This option restarts the PC or opens BIOS/UEFI setup.')
-    if re.search(r'RadeonSoftware\.exe', body, re.IGNORECASE):
-        notes.append('This option opens AMD Software briefly while applying AMD settings.')
 
-    return '\n\n'.join(notes) if notes else None
+_LAUNCH = re.compile(
+    r'^Start-Process\s+(?:-FilePath\s+)?(?:"([^"]+)"|(\S+))'
+    r'(?:\s+-ArgumentList\s+"([^"]*)")?\s*$', re.IGNORECASE)
 
 
-def classify_option(label: str, body: str) -> str:
-    low = label.lower()
-    if "check" in low:
-        return "check"
-    targets = START_PROCESS.findall(body)
-    meaningful = [t for t in targets if not t.lower().startswith(("powershell", "cmd"))]
-    if meaningful and len(body.strip().splitlines()) <= 6:
-        return "launch"
-    return "apply"
+def parse_launch(body: str):
+    """(target, arguments) when the whole option is one Start-Process.
+
+    Anything more than one statement runs as a script instead. The old
+    version took the first Start-Process target from bodies of up to six
+    lines and threw the rest away, arguments included, so Pointer
+    Precision opened Control Panel's front page instead of the mouse
+    tab and the UWP check never listed a single package.
+    """
+    lines = [l.strip() for l in pslex.mask(body, strings=False).splitlines()
+             if l.strip() and l.strip().lower() != "return"]
+    if len(lines) != 1:
+        return None
+    m = _LAUNCH.match(lines[0])
+    if not m:
+        return None
+    target = m.group(1) or m.group(2)
+    if target.lower().startswith(("powershell", "cmd", "$")):
+        return None
+    return target, m.group(3)
 
 
 def control_for(options) -> str:
     applies = [o for o in options if o["kind"] == "apply"]
     if not applies:
-        return "actions"          # only check / launch buttons
+        return "actions"
     if len(applies) == 1 and len(options) == 1:
         return "button"
     return "dropdown"
+
+
+def check_functions(script_path: str, label: str, body: str, known: set):
+    defined = set(pslex.function_definitions(body))
+    masked = pslex.mask(body)
+    for name in known:
+        if name in defined:
+            continue
+        if re.search(r"(?i)\b" + re.escape(name) + r"\b", masked):
+            raise ValueError(
+                f"{script_path} :: {label}: calls {name}, which this body "
+                "never defines (preamble capture missed it?)")
 
 
 def main() -> int:
@@ -301,11 +443,12 @@ def main() -> int:
     scripts_out = Path(sys.argv[2])
     json_out = Path(sys.argv[3])
     scripts_out.mkdir(parents=True, exist_ok=True)
-
     categories = []
     total = 0
     stats = {"dropdown": 0, "button": 0, "actions": 0}
     hardening_stats: dict = {}
+    problems = []
+    warnings = []
 
     for folder in sorted(p for p in src.iterdir() if p.is_dir() and p.name in CATEGORY_META):
         cat_name, cat_desc = CATEGORY_META[folder.name]
@@ -316,118 +459,135 @@ def main() -> int:
             stem = ps1.stem
             m = re.match(r"(\d+)\s+(.*)", stem)
             order, name = (int(m.group(1)), m.group(2)) if m else (99, stem)
+            script_path = f"{folder.name}/{ps1.name}"
+            name = NAME_OVERRIDES.get(script_path, name)
+            known_functions = set(pslex.function_definitions(text)) | {
+                "invoke-verifieddownload", "get-ultimatestagingdir"}
 
             menu_items = extract_menu(text)
             cases = find_switch_cases(text)
-            options = []
+            raw_options = []
             if menu_items and cases:
+                preamble, postamble = split_script(text)
                 for num, label in menu_items:
-                    raw_body = cases.get(num, "")
-                    body = clean_body(raw_body)
-                    kind = classify_option(label, body)
-                    if kind in ("apply", "check") and not body.strip():
-                        continue  # e.g. a menu "Exit" entry with no real body
-                    sig, dels = signature(body)
-                    opt = {"label": label, "kind": kind}
-                    if kind in ("apply", "check"):
-                        opt["bodyFile"] = f"{folder.name}/{ps1.name}#opt{num}"
-                        opt["body"] = body
-                    else:
-                        targets = START_PROCESS.findall(body)
-                        opt["target"] = targets[0] if targets else ""
-                        opt["body"] = body
-                    if sig:
-                        opt["signature"] = sig
-                    if dels:
-                        opt["deletes"] = dels
-                    inputs = extract_inputs(body)
-                    if inputs:
-                        opt["inputs"] = inputs
-                    confirmation = confirmation_message(raw_body)
-                    if confirmation:
-                        opt["confirmation"] = confirmation
-                    options.append(opt)
+                    if num not in cases:
+                        continue
+                    case = clean_body(cases[num], drop_top_exit=bool(postamble.strip()))
+                    if not case.strip() or case.strip() == "return":
+                        continue
+                    # A one-statement case (open a page, restart to BIOS)
+                    # needs none of the setup around it, and making TO BIOS
+                    # download a profile inspector first would let a dead
+                    # mirror block a reboot.
+                    statements = [l for l in pslex.mask(case, strings=False).splitlines()
+                                  if l.strip() and l.strip() != "return"]
+                    if len(statements) <= 1:
+                        raw_options.append((label, case, f"{script_path}#opt{num}", case))
+                        continue
+                    parts = [clean_body(preamble, drop_top_exit=True)] if preamble.strip() else []
+                    parts.append(case)
+                    if postamble.strip():
+                        parts.append(clean_body(postamble))
+                    raw_options.append((label, "\n".join(p for p in parts if p.strip()),
+                                        f"{script_path}#opt{num}", case))
             else:
-                # no menu: whole script is one action
-                targets = START_PROCESS.findall(text)
-                body = clean_body(text)
-                if targets and len(body.strip().splitlines()) <= 4:
-                    options.append({"label": "Open", "kind": "launch",
-                                    "target": targets[0], "body": body})
+                full = clean_body(text)
+                raw_options.append(("Run", full, f"{script_path}#full", full))
+
+            options = []
+            for label, body, body_file, case in raw_options:
+                # The ARM64 variant is derived before hardening so the arch
+                # swaps keep matching upstream text, then it goes through
+                # exactly the same hardening as the x64 body. It used to
+                # skip it entirely, Temp staging and all.
+                variant = arm64_variant(script_path, body)
+                noop = script_path in ARM64_BODIES
+                body, unverified = apply_hardening(script_path, body, hardening_stats)
+                launch = parse_launch(body)
+                risk = risk_for(script_path, label)
+                hits = danger_hits(body)
+                if hits and not risk:
+                    # A missing warning is worth shouting about, but it is
+                    # not a reason to drop an upstream script.
+                    warnings.append(
+                        f"{script_path} :: {label}: {', '.join(hits)}, but "
+                        "hardening.py has no risk entry for it")
+
+                if launch and not hits:
+                    opt = {"label": "Open" if label == "Run" else label,
+                           "kind": "launch", "target": launch[0], "body": body}
+                    if launch[1]:
+                        opt["arguments"] = launch[1]
                 else:
-                    sig, dels = signature(body)
-                    opt = {"label": "Run", "kind": "apply", "body": body,
-                           "bodyFile": f"{folder.name}/{ps1.name}#full"}
+                    kind = "check" if ("check" in label.lower() and not hits) else "apply"
+                    opt = {"label": label, "kind": kind,
+                           "bodyFile": body_file, "body": body}
+                    sig, dels, complete = signature(case, whole=body)
                     if sig:
                         opt["signature"] = sig
                     if dels:
                         opt["deletes"] = dels
-                    inputs = extract_inputs(body)
-                    if inputs:
-                        opt["inputs"] = inputs
-                    confirmation = confirmation_message(text)
-                    if confirmation:
-                        opt["confirmation"] = confirmation
-                    options.append(opt)
+                    if sig or dels:
+                        opt["signatureComplete"] = complete
+                inputs = extract_inputs(body)
+                if inputs:
+                    opt["inputs"] = inputs
+                if risk:
+                    opt["risk"], opt["riskText"] = risk
+                notes = interaction_notes(body, inputs, bool(risk), unverified)
+                if notes:
+                    opt["confirmation"] = notes
+                if variant:
+                    variant, _ = apply_hardening(script_path, variant, hardening_stats)
+                    opt["arm64Body"] = variant
+                    if noop:
+                        opt["arm64Noop"] = True
+                try:
+                    validate_body(script_path, label, body)
+                    check_functions(script_path, label, body, known_functions)
+                    if variant:
+                        validate_body(script_path, label + " (ARM64)", variant)
+                except ValueError as e:
+                    problems.append(str(e))
+                options.append(opt)
+
+            # Advanced options without a specific risk entry get the
+            # generic Advanced review in the app, which is the one prompt
+            # the ConfirmAdvanced setting is allowed to turn off.
 
             control = control_for(options)
             stats[control] += 1
-            script_path = f"{folder.name}/{ps1.name}"
-            for opt in options:
-                if opt.get("body"):
-                    variant = arm64_variant(script_path, opt["body"])
-                    if variant:
-                        opt["arm64Body"] = variant
-            # Security hardening (tools/hardening.py): private staging for
-            # download/extract/execute chains and verified downloads for
-            # direct-from-vendor payloads. Applied after the ARM64 variant
-            # is derived so the arch swaps keep matching the original text;
-            # ARM64 variant bodies are not hardened yet.
-            for opt in options:
-                if opt.get("body"):
-                    opt["body"] = apply_hardening(script_path, opt["body"], hardening_stats)
-            # No Advanced apply may ship without a confirmation: if the
-            # settings-file gate is ever disabled (or tampered with), these
-            # options still prompt. Options that already carry a console
-            # derived confirmation keep it.
-            if cat_name == "Advanced":
-                for opt in options:
-                    if opt["kind"] == "apply" and not opt.get("confirmation"):
-                        opt["confirmation"] = CONFIRMATION_OVERRIDES.get(
-                            (script_path, opt["label"]),
-                            ADVANCED_CONFIRMATION.format(label=opt["label"]))
             recommended = next((o["label"] for o in options
                                 if "recommended" in o["label"].lower()), None)
             tweak = {
-                "id": f"{cat_name.lower()}-{order}-{re.sub(r'[^a-z0-9]+', '-', name.lower()).strip('-')}",
+                "id": f"{cat_name.lower()}-{order}-{re.sub(r'[^a-z0-9]+', '-', (m.group(2) if m else stem).lower()).strip('-')}",
                 "name": name,
-                "description": DESCRIPTIONS.get(f"{folder.name}/{ps1.name}", ""),
+                "description": DESCRIPTIONS.get(script_path, ""),
                 "order": order,
-                "script": f"{folder.name}/{ps1.name}",
+                "script": script_path,
                 "control": control,
                 "options": options,
             }
             if recommended:
                 tweak["recommended"] = recommended
-            if cat_name == "Advanced":
+            if cat_name == "Advanced" or any(o.get("risk") == "high" for o in options):
                 tweak["risk"] = "high"
             tweaks.append(tweak)
             total += 1
-
-            # copy the pristine upstream script next to the app assets
             dst = scripts_out / folder.name
             dst.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ps1, dst / ps1.name)
-
         categories.append({"name": cat_name, "folder": folder.name,
                              "description": cat_desc, "tweaks": tweaks})
 
-    # Provenance: bind the emitted catalog to the exact upstream input it
-    # was generated from, so a reviewer (and the CI regen check) can tell
-    # whether the committed catalog corresponds to a known upstream state.
-    # The tree digest covers every consumed script, so it works for any
-    # input directory; the commit is recorded when the input is a git
-    # checkout (the documented refresh flow clones upstream).
+    for warning in warnings:
+        print(f"WARNING: no risk entry: {warning}", file=sys.stderr)
+    if problems:
+        print("REFUSING to emit the catalog (structural breakage only):", file=sys.stderr)
+        for problem in problems:
+            print(f"  - {problem}", file=sys.stderr)
+        return 1
+
     digest = hashlib.sha256()
     for ps1 in sorted(src.rglob("*.ps1")):
         digest.update(ps1.relative_to(src).as_posix().encode())
@@ -436,10 +596,6 @@ def main() -> int:
         digest.update(b"\0")
     upstream_commit = None
     try:
-        # Only trust a git HEAD when the input checkout actually is the
-        # upstream repo; otherwise (e.g. regenerating from this repo's own
-        # bundled Assets/Scripts in CI) the HEAD would name the wrong
-        # project and make regeneration non-reproducible.
         remote = subprocess.run(
             ["git", "-C", str(src), "remote", "get-url", "origin"],
             capture_output=True, text=True, timeout=10).stdout.strip()
@@ -458,8 +614,7 @@ def main() -> int:
         "upstream": {"commit": upstream_commit, "treeSha256": digest.hexdigest()},
         "categories": categories,
     }
-    missing = [f"{c['folder']}/{t['script'].split('/')[-1]}"
-               for c in categories for t in c["tweaks"] if not t["description"]]
+    missing = [t["script"] for c in categories for t in c["tweaks"] if not t["description"]]
     if missing:
         print(f"WARNING: {len(missing)} tweaks have no description: {missing[:5]}")
     json_out.parent.mkdir(parents=True, exist_ok=True)
