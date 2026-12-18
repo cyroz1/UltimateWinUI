@@ -75,15 +75,10 @@ public sealed partial class MainWindow : Window
             width,
             height));
 
-        // Below this the cards and their controls stop being usable even
-        // stacked. Also physical pixels, so it scales the same way. It
-        // won't track a later move to a display with a different scale,
-        // which only makes the floor a little off, not the layout.
-        if (appWindow.Presenter is OverlappedPresenter presenter)
-        {
-            presenter.PreferredMinimumWidth = (int)Math.Round(560 * scale);
-            presenter.PreferredMinimumHeight = (int)Math.Round(420 * scale);
-        }
+        // No minimum size here: OverlappedPresenter.PreferredMinimumWidth
+        // isn't in the Windows App SDK version this project references, and
+        // the layout now holds up at narrow widths anyway, since the pane
+        // collapses and the cards stack their controls.
     }
 
     private AppWindow GetAppWindow()
@@ -243,7 +238,9 @@ public sealed partial class MainWindow : Window
 
     private void SetSelectedNavigationItem(NavigationViewItem item)
     {
-        if (NavView.SelectedItem == item) return;
+        // Reference equality on purpose, these are the same item objects the
+        // pane holds. Spelled out so the compiler stops warning about it.
+        if (ReferenceEquals(NavView.SelectedItem, item)) return;
 
         _suppressSelection = true;
         try
