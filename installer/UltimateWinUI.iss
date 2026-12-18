@@ -135,17 +135,16 @@ begin
   DeleteFile(OutFile);
   // A script file rather than -Command, because quoting a pipeline
   // through Exec is where the first version of this died. SDDL on
-  // purpose: account names are localized, SDDL is not. The Sddl
-  // property is a PowerShell addition, so fall back to the .NET call.
+  // purpose: account names are localized, SDDL is not. The .NET call
+  // rather than Get-Acl, because an installer launched from PowerShell 7
+  // inherits a PSModulePath that stops Windows PowerShell loading its
+  // own security module, which the smoke test demonstrated.
   SaveStringToFile(ScriptFile,
     'param([string]$Path, [string]$Out)' + #13#10 +
     'try {' + #13#10 +
-    '  $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop' + #13#10 +
-    '  $sddl = $acl.Sddl' + #13#10 +
-    '  if (-not $sddl) {' + #13#10 +
-    '    $sddl = $acl.GetSecurityDescriptorSddlForm(' +
-    '[System.Security.AccessControl.AccessControlSections]::All)' + #13#10 +
-    '  }' + #13#10 +
+    '  $all = [System.Security.AccessControl.AccessControlSections]::All' + #13#10 +
+    '  $acl = New-Object System.Security.AccessControl.DirectorySecurity($Path, $all)' + #13#10 +
+    '  $sddl = $acl.GetSecurityDescriptorSddlForm($all)' + #13#10 +
     '  Set-Content -LiteralPath $Out -Value $sddl -Encoding Ascii' + #13#10 +
     '} catch {' + #13#10 +
     '  Set-Content -LiteralPath $Out -Value ("ERROR: " + $_.Exception.Message) -Encoding Ascii' + #13#10 +
