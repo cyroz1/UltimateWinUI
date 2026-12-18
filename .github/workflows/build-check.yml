@@ -25,9 +25,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform:
-          - x64
-          - arm64
+        include:
+          - platform: x64
+            runtime: win-x64
+          - platform: arm64
+            runtime: win-arm64
     steps:
       - name: Check out source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -39,4 +41,4 @@ jobs:
 
       - name: Build
         shell: pwsh
-        run: dotnet build src/UltimateWinUI/UltimateWinUI.csproj --configuration Release -p:Platform=${{ matrix.platform }}
+        run: dotnet build src/UltimateWinUI/UltimateWinUI.csproj --configuration Release -p:Platform=${{ matrix.platform }} --runtime ${{ matrix.runtime }}
