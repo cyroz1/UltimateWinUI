@@ -21,17 +21,45 @@ runs:
       run: choco install innosetup --version=6.7.1 --allow-downgrade --yes --no-progress
 
     # Pinning the package is not proof the binary is that version, which
-    # is exactly how the 6.2.1 pin went unnoticed. Check ISCC itself and
-    # fail loudly rather than build an installer with an unknown compiler.
+    # is exactly how the 6.2.1 pin went unnoticed. Ask the compiler, and
+    # fail loudly rather than build an installer with an unknown one.
+    # ISCC.exe carries no version resource (VersionInfo reads 0.0.0.0, as
+    # the first run of this action demonstrated), so the version comes
+    # from the banner ISCC prints, with the uninstall registry entry as a
+    # fallback in case a future ISCC stops printing it.
     - name: Verify ISCC version
       shell: pwsh
       run: |
         $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
         if (-not (Test-Path $iscc)) { throw "Inno Setup compiler not found at $iscc" }
-        $info = (Get-Item $iscc).VersionInfo
-        $reported = @($info.FileVersion, $info.ProductVersion) | Where-Object { $_ }
-        Write-Host "ISCC at $iscc reports version: $($reported -join ', ')"
-        if (-not ($reported | Where-Object { $_ -match '^6\.7\.1(\.|$)' })) {
-          throw "Expected Inno Setup 6.7.1, but ISCC reports '$($reported -join ', ')'. Refusing to build an installer with a compiler that is not the pinned one."
+
+        # No arguments prints the banner and usage, and exits nonzero.
+        $banner = (& $iscc 2>&1 | Out-String)
+        Write-Host ($banner -split "`r?`n" | Select-Object -First 3 | Out-String)
+
+        $reported = $null
+        $source = $null
+        if ($banner -match 'Inno Setup (\d+\.\d+\.\d+)') {
+          $reported = $Matches[1]
+          $source = 'the ISCC banner'
+        } else {
+          foreach ($key in @(
+            'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Inno Setup 6_is1',
+            'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Inno Setup 6_is1')) {
+            $entry = Get-ItemProperty -Path $key -ErrorAction SilentlyContinue
+            if ($entry -and $entry.DisplayVersion -match '^(\d+\.\d+\.\d+)') {
+              $reported = $Matches[1]
+              $source = "the uninstall registry entry ($key)"
+              break
+            }
+          }
+        }
+
+        if (-not $reported) {
+          throw "Could not determine the Inno Setup version from the ISCC banner or the registry. Refusing to build an installer with a compiler of unknown version."
+        }
+        Write-Host "Inno Setup $reported, according to $source."
+        if ($reported -ne '6.7.1') {
+          throw "Expected Inno Setup 6.7.1, but $source says $reported. Refusing to build an installer with a compiler that is not the pinned one."
         }
         "ISCC=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
