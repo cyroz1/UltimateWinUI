@@ -220,8 +220,10 @@ screenshots by hand.
 What the release workflow does and does not guarantee:
 
 - Every action is pinned to a full commit SHA, Python to 3.12, and Inno Setup
-  to 6.7.1, with a step that asserts ISCC itself reports 6.7.1 before anything
-  builds with it. That assertion exists because the old 6.2.1 pin could not
+  to 6.7.1, with a step that asserts the installed version really is 6.7.1
+  before anything builds with it (ISCC itself will not say; it has no version
+  resource and its banner only reads "Inno Setup 6"). That assertion exists
+  because the old 6.2.1 pin could not
   compile this installer at all, and CI stayed green by quietly using the
   newer Inno Setup from the runner image. Dependabot proposes moving the pins
   weekly, and nothing merges itself.
