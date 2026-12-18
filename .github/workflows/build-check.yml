@@ -1,0 +1,42 @@
+name: Build check
+
+# The release workflow only runs on tags, which is how a commit that had
+# never compiled (bd465bd) sat on main undetected. This builds the app on
+# every push to main and every pull request, so a C# or XAML error shows up
+# on the commit that introduced it instead of at the next release.
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: build-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build ${{ matrix.platform }}
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - x64
+          - arm64
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up .NET 8
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Build
+        shell: pwsh
+        run: dotnet build src/UltimateWinUI/UltimateWinUI.csproj --configuration Release -p:Platform=${{ matrix.platform }}

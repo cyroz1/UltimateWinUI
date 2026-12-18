@@ -159,6 +159,7 @@ public sealed class Runner
         // randomized directory names still apply.
         try
         {
+            var admins = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
             var security = new DirectorySecurity();
             security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
             var rights = FileSystemRights.FullControl;
@@ -167,9 +168,35 @@ public sealed class Runner
                 new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
                 rights, inheritance, PropagationFlags.None, AccessControlType.Allow));
             security.AddAccessRule(new FileSystemAccessRule(
-                new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
+                admins,
                 rights, inheritance, PropagationFlags.None, AccessControlType.Allow));
-            Directory.SetAccessControl(_workDir, security);
+            // The static Directory.SetAccessControl(path, security) only
+            // exists on .NET Framework. On modern .NET the same call hangs
+            // off DirectoryInfo, and it writes only the sections that were
+            // modified, so this sets the protected DACL above and leaves
+            // the owner alone for the moment.
+            var workDir = new DirectoryInfo(_workDir);
+            workDir.SetAccessControl(security);
+
+            // The DACL alone does not deliver the promise above. The work
+            // dir lives in the user's local app data, so the user owns it,
+            // and an owner always keeps WRITE_DAC no matter what the DACL
+            // says. A medium-integrity process running as the same user
+            // could simply grant itself access back and plant a script.
+            // Handing ownership to Administrators closes that. It goes in
+            // its own try so a token that cannot assign ownership still
+            // keeps the restricted DACL instead of losing both.
+            try
+            {
+                var ownership = workDir.GetAccessControl();
+                ownership.SetOwner(admins);
+                workDir.SetAccessControl(ownership);
+            }
+            catch (Exception ex)
+            {
+                _log.Write("Work directory ACL is restricted, but ownership " +
+                           "could not move to Administrators: " + ex.Message);
+            }
         }
         catch (Exception ex)
         {
