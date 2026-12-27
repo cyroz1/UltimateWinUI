@@ -1,5 +1,5 @@
 ; UltimateWinUI installer (Inno Setup 6)
-; Build: iscc /DAppVersion=1.0.4 /DPublishDir=<dotnet publish output> UltimateWinUI.iss
+; Build: iscc /DAppVersion=1.0.6 /DPublishDir=<dotnet publish output> UltimateWinUI.iss
 ; CI passes both defines; the defaults below work for a local publish to ..\artifacts\publish\win-x64
 ;
 ; Needs Inno Setup 6.3 or newer: x64compatible (the default ArchAllowed)
@@ -7,7 +7,7 @@
 ; this script at all. CI pins 6.7.1.
 
 #ifndef AppVersion
-  #define AppVersion "1.0.4"
+  #define AppVersion "1.0.6"
 #endif
 #ifndef PublishDir
   #define PublishDir "..\artifacts\publish\win-x64"
@@ -23,6 +23,7 @@
 #endif
 
 [Setup]
+SetupIconFile=..\src\UltimateWinUI\Assets\UltimateWinUI.ico
 AppId={{8F3B0C6A-9A41-4E2E-B5E7-3C2D1A0F9E77}
 AppName=UltimateWinUI
 AppVersion={#AppVersion}

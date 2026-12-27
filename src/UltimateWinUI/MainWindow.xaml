@@ -13,7 +13,7 @@
         <!-- Title bar -->
         <Grid x:Name="AppTitleBar" Grid.Row="0" Height="40">
             <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="16,0,0,0" Spacing="8">
-                <FontIcon Glyph="&#xE713;" FontSize="16" />
+                <Image Source="ms-appx:///Assets/UltimateWinUI.png" Width="20" Height="20" />
                 <TextBlock Text="UltimateWinUI" FontSize="13" VerticalAlignment="Center" />
                 <TextBlock Text="FR33THY Ultimate library" FontSize="12"
                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"

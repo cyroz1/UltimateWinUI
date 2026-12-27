@@ -26,6 +26,7 @@ public sealed partial class MainWindow : Window
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(AppTitleBar);
 
+        GetAppWindow().SetIcon(System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "UltimateWinUI.ico"));
         SizeWindowForDisplay();
         Title = "UltimateWinUI";
 
